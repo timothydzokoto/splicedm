@@ -1,4 +1,5 @@
 mod bridge;
+mod categories;
 mod db;
 mod downloader;
 pub mod error;
@@ -29,6 +30,41 @@ use crate::media::{
 };
 use crate::protocol::{RequestHeaders, BRIDGE_CONFIG_FILENAME};
 use crate::state::DownloadManagerState;
+
+#[tauri::command]
+fn reveal_in_folder(path: String) -> Result<(), DownloadError> {
+    let target = PathBuf::from(path.trim());
+    if !target.exists() {
+        return Err(DownloadError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("File not found on disk: {}", target.display()),
+        )));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg("/select,")
+            .arg(&target)
+            .spawn()?;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(&target)
+            .spawn()?;
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let dir = target.parent().unwrap_or(target.as_path());
+        std::process::Command::new("xdg-open").arg(dir).spawn()?;
+    }
+
+    Ok(())
+}
 
 #[tauri::command]
 fn get_default_download_dir(app: AppHandle) -> Result<String, DownloadError> {
@@ -73,6 +109,8 @@ async fn download_media_stream(
     title: Option<String>,
     preferred_ext: Option<String>,
     headers: Option<RequestHeaders>,
+    is_audio_only: Option<bool>,
+    organize_by_category: Option<bool>,
     on_event: Channel<MediaDownloadEvent>,
 ) -> Result<MediaDownloadResult, DownloadError> {
     let resolved_dir = match output_dir.map(|d| d.trim().to_owned()) {
@@ -111,6 +149,8 @@ async fn download_media_stream(
             title,
             preferred_ext,
             headers: headers.unwrap_or_default(),
+            is_audio_only: is_audio_only.unwrap_or(false),
+            organize_by_category: organize_by_category.unwrap_or(true),
         },
         progress_tx,
         control_rx,
@@ -143,6 +183,7 @@ async fn start_download(
     headers: Option<RequestHeaders>,
     suggested_filename: Option<String>,
     tab_url: Option<String>,
+    organize_by_category: Option<bool>,
     on_event: Channel<DownloadEvent>,
 ) -> Result<DownloadResult, DownloadError> {
     let resolved_dir = match output_dir.map(|d| d.trim().to_owned()) {
@@ -181,6 +222,7 @@ async fn start_download(
             headers: headers.unwrap_or_default(),
             suggested_filename,
             tab_url,
+            organize_by_category: organize_by_category.unwrap_or(true),
         },
         progress_tx,
         control_rx,
@@ -336,6 +378,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_default_download_dir,
+            reveal_in_folder,
             get_bridge_status,
             detect_stream_url,
             inspect_media_formats,

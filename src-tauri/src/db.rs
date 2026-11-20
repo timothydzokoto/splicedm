@@ -5,6 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
+use crate::categories::FileCategory;
 use crate::error::DownloadError;
 use crate::protocol::RequestHeaders;
 
@@ -78,6 +79,8 @@ pub struct DownloadRecord {
     pub headers: RequestHeaders,
     #[serde(default)]
     pub tab_url: Option<String>,
+    #[serde(default)]
+    pub category: FileCategory,
     pub status: PersistedStatus,
     pub error_message: Option<String>,
     pub created_at: i64,
@@ -120,6 +123,7 @@ impl DownloadDb {
                 last_modified TEXT,
                 headers_json TEXT,
                 tab_url TEXT,
+                category TEXT NOT NULL DEFAULT 'other',
                 status TEXT NOT NULL,
                 error_message TEXT,
                 created_at INTEGER NOT NULL,
@@ -167,6 +171,7 @@ impl DownloadDb {
                 last_modified TEXT,
                 headers_json TEXT,
                 tab_url TEXT,
+                category TEXT NOT NULL DEFAULT 'other',
                 status TEXT NOT NULL,
                 error_message TEXT,
                 created_at INTEGER NOT NULL,
@@ -223,6 +228,12 @@ impl DownloadDb {
         }
         if !columns.iter().any(|col| col == "tab_url") {
             conn.execute("ALTER TABLE downloads ADD COLUMN tab_url TEXT", [])?;
+        }
+        if !columns.iter().any(|col| col == "category") {
+            conn.execute(
+                "ALTER TABLE downloads ADD COLUMN category TEXT NOT NULL DEFAULT 'other'",
+                [],
+            )?;
         }
         Ok(())
     }
@@ -281,8 +292,8 @@ impl DownloadDb {
                 "INSERT INTO downloads (
                     id, url, file_name, output_path, part_path, total_bytes, bytes_downloaded,
                     supports_ranges, segment_count, etag, last_modified, headers_json, tab_url,
-                    status, error_message, created_at, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                    category, status, error_message, created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
                 params![
                     record.id,
                     record.url,
@@ -297,6 +308,7 @@ impl DownloadDb {
                     record.last_modified,
                     headers_json,
                     record.tab_url,
+                    record.category.as_db_str(),
                     record.status.as_str(),
                     record.error_message,
                     record.created_at,
@@ -489,7 +501,7 @@ fn get_download_sync(conn: &Connection, download_id: &str) -> Result<Option<Down
         .query_row(
             "SELECT id, url, file_name, output_path, part_path, total_bytes, bytes_downloaded,
                     supports_ranges, segment_count, etag, last_modified, headers_json, tab_url,
-                    status, error_message, created_at, updated_at
+                    category, status, error_message, created_at, updated_at
              FROM downloads
              WHERE id = ?1",
             params![download_id],
@@ -509,9 +521,10 @@ fn get_download_sync(conn: &Connection, download_id: &str) -> Result<Option<Down
                     row.get::<_, Option<String>>(11)?,
                     row.get::<_, Option<String>>(12)?,
                     row.get::<_, String>(13)?,
-                    row.get::<_, Option<String>>(14)?,
-                    row.get::<_, i64>(15)?,
+                    row.get::<_, String>(14)?,
+                    row.get::<_, Option<String>>(15)?,
                     row.get::<_, i64>(16)?,
+                    row.get::<_, i64>(17)?,
                 ))
             },
         )
@@ -531,6 +544,7 @@ fn get_download_sync(conn: &Connection, download_id: &str) -> Result<Option<Down
         last_modified,
         headers_json,
         tab_url,
+        category_str,
         status_str,
         error_message,
         created_at,
@@ -590,6 +604,7 @@ fn get_download_sync(conn: &Connection, download_id: &str) -> Result<Option<Down
         last_modified,
         headers,
         tab_url,
+        category: FileCategory::from_db(&category_str),
         status: PersistedStatus::from_db(&status_str),
         error_message,
         created_at,
@@ -638,6 +653,7 @@ mod tests {
             last_modified: None,
             headers: RequestHeaders::default(),
             tab_url: None,
+            category: FileCategory::Compressed,
             status: PersistedStatus::Downloading,
             error_message: None,
             created_at: now,
@@ -732,6 +748,7 @@ mod tests {
                 last_modified: None,
                 headers: RequestHeaders::default(),
                 tab_url: None,
+                category: FileCategory::Other,
                 status: PersistedStatus::Downloading,
                 error_message: None,
                 created_at: now,

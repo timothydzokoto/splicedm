@@ -10,6 +10,7 @@ use tokio::fs;
 use tokio::sync::{mpsc, watch};
 use url::Url;
 
+use crate::categories::{classify_file, resolve_target_dir, FileCategory};
 use crate::downloader::{resolve_unique_path, sanitize_filename};
 use crate::error::DownloadError;
 use crate::protocol::RequestHeaders;
@@ -72,6 +73,8 @@ pub struct MediaDownloadRequest {
     pub title: Option<String>,
     pub preferred_ext: Option<String>,
     pub headers: RequestHeaders,
+    pub is_audio_only: bool,
+    pub organize_by_category: bool,
 }
 
 /// Real-time lifecycle and progress events emitted during a sidecar media download.
@@ -85,6 +88,7 @@ pub enum MediaDownloadEvent {
         title: String,
         format_id: String,
         needs_audio_merge: bool,
+        category: FileCategory,
     },
     #[serde(rename_all = "camelCase")]
     Progress {
@@ -104,6 +108,7 @@ pub enum MediaDownloadEvent {
         download_id: String,
         file_name: String,
         output_path: String,
+        category: FileCategory,
         bytes_downloaded: u64,
         elapsed_ms: u64,
     },
@@ -123,6 +128,7 @@ pub struct MediaDownloadResult {
     pub download_id: String,
     pub file_name: String,
     pub output_path: String,
+    pub category: FileCategory,
     pub bytes_downloaded: u64,
     pub elapsed_ms: u64,
     pub merged_with_ffmpeg: bool,
@@ -330,7 +336,21 @@ pub async fn download_media_stream(
         .unwrap_or_else(|| "media_stream".to_owned());
     let base_stem = sanitize_filename(&display_title);
 
-    fs::create_dir_all(&request.output_dir).await?;
+    let category = if request.is_audio_only {
+        FileCategory::Audio
+    } else if let Some(ref ext) = request.preferred_ext {
+        let inferred = classify_file(&format!("stream.{ext}"), None);
+        if matches!(inferred, FileCategory::Audio | FileCategory::Video) {
+            inferred
+        } else {
+            FileCategory::Video
+        }
+    } else {
+        FileCategory::Video
+    };
+
+    let target_dir = resolve_target_dir(&request.output_dir, category, request.organize_by_category);
+    fs::create_dir_all(&target_dir).await?;
 
     let short_id: String = request
         .download_id
@@ -338,7 +358,7 @@ pub async fn download_media_stream(
         .filter(|c| c.is_ascii_alphanumeric())
         .take(8)
         .collect();
-    let temp_dir = request.output_dir.join(format!(".splicedm-tmp-{short_id}"));
+    let temp_dir = target_dir.join(format!(".splicedm-tmp-{short_id}"));
     fs::create_dir_all(&temp_dir).await?;
 
     let _ = progress_tx
@@ -348,6 +368,7 @@ pub async fn download_media_stream(
             title: display_title.clone(),
             format_id: request.format_id.clone(),
             needs_audio_merge: request.needs_audio_merge,
+            category,
         })
         .await;
 
@@ -356,6 +377,7 @@ pub async fn download_media_stream(
         &request,
         &trimmed_url,
         &base_stem,
+        &target_dir,
         &temp_dir,
         &progress_tx,
         &mut control_rx,
@@ -384,6 +406,7 @@ pub async fn download_media_stream(
                     download_id: request.download_id.clone(),
                     file_name: file_name.clone(),
                     output_path: output_path.clone(),
+                    category,
                     bytes_downloaded,
                     elapsed_ms,
                 })
@@ -393,6 +416,7 @@ pub async fn download_media_stream(
                 download_id: request.download_id,
                 file_name,
                 output_path,
+                category,
                 bytes_downloaded,
                 elapsed_ms,
                 merged_with_ffmpeg,
@@ -418,11 +442,13 @@ pub async fn download_media_stream(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_sidecar_pipeline(
     app: &AppHandle,
     request: &MediaDownloadRequest,
     url: &str,
     base_stem: &str,
+    target_dir: &Path,
     temp_dir: &Path,
     progress_tx: &mpsc::Sender<MediaDownloadEvent>,
     control_rx: &mut watch::Receiver<ControlSignal>,
@@ -473,7 +499,7 @@ async fn execute_sidecar_pipeline(
         let container = choose_merge_container(&video_ext, &audio_ext);
         let desired_name = format!("{base_stem}.{container}");
         let final_path =
-            resolve_unique_path(&request.output_dir, &desired_name, &request.download_id).await;
+            resolve_unique_path(target_dir, &desired_name, &request.download_id).await;
         let final_name = final_path
             .file_name()
             .and_then(OsStr::to_str)
@@ -521,7 +547,7 @@ async fn execute_sidecar_pipeline(
         if downloaded_ext == "ts" {
             let desired_name = format!("{base_stem}.mp4");
             let final_path =
-                resolve_unique_path(&request.output_dir, &desired_name, &request.download_id).await;
+                resolve_unique_path(target_dir, &desired_name, &request.download_id).await;
             let final_name = final_path
                 .file_name()
                 .and_then(OsStr::to_str)
@@ -556,7 +582,7 @@ async fn execute_sidecar_pipeline(
         };
         let desired_name = format!("{base_stem}.{ext}");
         let final_path =
-            resolve_unique_path(&request.output_dir, &desired_name, &request.download_id).await;
+            resolve_unique_path(target_dir, &desired_name, &request.download_id).await;
         fs::rename(&downloaded_file, &final_path).await?;
         Ok((final_path, false))
     }

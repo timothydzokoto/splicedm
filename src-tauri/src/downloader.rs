@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use reqwest::header::{
-    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, COOKIE, ETAG, LAST_MODIFIED, RANGE,
-    REFERER, USER_AGENT,
+    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, ETAG, LAST_MODIFIED,
+    RANGE, REFERER, USER_AGENT,
 };
 use reqwest::StatusCode;
 use serde::Serialize;
@@ -18,6 +18,7 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 use url::Url;
 
+use crate::categories::{classify_file, resolve_target_dir, FileCategory};
 use crate::db::{now_epoch_ms, DownloadDb, DownloadRecord, PersistedStatus, SegmentRecord};
 use crate::error::DownloadError;
 use crate::protocol::{RefreshedCredentials, RequestHeaders};
@@ -56,6 +57,7 @@ pub enum DownloadEvent {
         url: String,
         file_name: String,
         output_path: String,
+        category: FileCategory,
         total_bytes: Option<u64>,
         bytes_downloaded: u64,
         supports_ranges: bool,
@@ -110,6 +112,7 @@ pub struct DownloadRequest {
     pub headers: RequestHeaders,
     pub suggested_filename: Option<String>,
     pub tab_url: Option<String>,
+    pub organize_by_category: bool,
 }
 
 /// Summary returned when a download finishes successfully.
@@ -119,6 +122,7 @@ pub struct DownloadResult {
     pub download_id: String,
     pub file_name: String,
     pub output_path: String,
+    pub category: FileCategory,
     pub bytes_downloaded: u64,
     pub elapsed_ms: u64,
     pub segment_count: u32,
@@ -133,6 +137,7 @@ struct ProbeMetadata {
     etag: Option<String>,
     last_modified: Option<String>,
     content_disposition_filename: Option<String>,
+    content_type: Option<String>,
 }
 
 enum WorkerMessage {
@@ -337,6 +342,7 @@ pub async fn resume_download(
             url: record.url.clone(),
             file_name: record.file_name.clone(),
             output_path: record.output_path.clone(),
+            category: record.category,
             total_bytes: Some(total_bytes),
             bytes_downloaded: record.bytes_downloaded,
             supports_ranges: true,
@@ -385,18 +391,20 @@ async fn start_segmented_download(
         .or_else(|| filename_from_url(&fallback_url))
         .unwrap_or_else(|| FALLBACK_FILENAME.to_owned());
     let safe_filename = sanitize_filename(&raw_filename);
+    let category = classify_file(&safe_filename, meta.content_type.as_deref());
+    let target_dir = resolve_target_dir(&request.output_dir, category, request.organize_by_category);
 
-    fs::create_dir_all(&request.output_dir).await?;
+    fs::create_dir_all(&target_dir).await?;
 
     let final_path =
-        resolve_unique_path(&request.output_dir, &safe_filename, &request.download_id).await;
+        resolve_unique_path(&target_dir, &safe_filename, &request.download_id).await;
     let resolved_file_name = final_path
         .file_name()
         .and_then(OsStr::to_str)
         .unwrap_or(&safe_filename)
         .to_owned();
     let final_path_str = final_path.to_string_lossy().into_owned();
-    let part_path = build_part_path(&request.output_dir, &resolved_file_name, &request.download_id);
+    let part_path = build_part_path(&target_dir, &resolved_file_name, &request.download_id);
     let part_path_str = part_path.to_string_lossy().into_owned();
 
     // Pre-allocate the `.part` file to exact target size so concurrent segment workers
@@ -423,6 +431,7 @@ async fn start_segmented_download(
         last_modified: meta.last_modified,
         headers: request.headers.sanitized(),
         tab_url: request.tab_url,
+        category,
         status: PersistedStatus::Downloading,
         error_message: None,
         created_at: now,
@@ -441,6 +450,7 @@ async fn start_segmented_download(
             url: record.url.clone(),
             file_name: resolved_file_name,
             output_path: final_path_str,
+            category,
             total_bytes: Some(total_bytes),
             bytes_downloaded: 0,
             supports_ranges: true,
@@ -906,6 +916,7 @@ async fn execute_segmented_transfer(
             download_id: record.id,
             file_name: record.file_name,
             output_path: record.output_path,
+            category: record.category,
             bytes_downloaded: total_bytes,
             elapsed_ms,
             segment_count: record.segment_count,
@@ -1155,19 +1166,27 @@ async fn start_single_stream_download(
                 .map(str::to_owned)
         })
         .unwrap_or_else(|| extract_filename(&response, &parsed_url));
+    let content_type = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+        .or_else(|| probe.as_ref().and_then(|p| p.content_type.clone()));
     let safe_filename = sanitize_filename(&raw_filename);
+    let category = classify_file(&safe_filename, content_type.as_deref());
+    let target_dir = resolve_target_dir(&request.output_dir, category, request.organize_by_category);
 
-    fs::create_dir_all(&request.output_dir).await?;
+    fs::create_dir_all(&target_dir).await?;
 
     let final_path =
-        resolve_unique_path(&request.output_dir, &safe_filename, &request.download_id).await;
+        resolve_unique_path(&target_dir, &safe_filename, &request.download_id).await;
     let resolved_file_name = final_path
         .file_name()
         .and_then(OsStr::to_str)
         .unwrap_or(&safe_filename)
         .to_owned();
     let final_path_str = final_path.to_string_lossy().into_owned();
-    let part_path = build_part_path(&request.output_dir, &resolved_file_name, &request.download_id);
+    let part_path = build_part_path(&target_dir, &resolved_file_name, &request.download_id);
     let part_path_str = part_path.to_string_lossy().into_owned();
 
     let now = now_epoch_ms();
@@ -1185,6 +1204,7 @@ async fn start_single_stream_download(
         last_modified: probe.as_ref().and_then(|p| p.last_modified.clone()),
         headers: request.headers.sanitized(),
         tab_url: request.tab_url,
+        category,
         status: PersistedStatus::Downloading,
         error_message: None,
         created_at: now,
@@ -1200,6 +1220,7 @@ async fn start_single_stream_download(
             url: request.url.clone(),
             file_name: resolved_file_name.clone(),
             output_path: final_path_str.clone(),
+            category,
             total_bytes,
             bytes_downloaded: 0,
             supports_ranges: false,
@@ -1266,6 +1287,7 @@ async fn start_single_stream_download(
                 download_id: request.download_id,
                 file_name: resolved_file_name,
                 output_path: final_path_str,
+                category,
                 bytes_downloaded,
                 elapsed_ms,
                 segment_count: 1,
@@ -1472,6 +1494,11 @@ async fn probe_remote_file(
         .and_then(|v| v.to_str().ok())
         .and_then(parse_content_disposition_filename);
 
+    let content_type = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+
     Ok(Some(ProbeMetadata {
         final_url: response.url().clone(),
         total_bytes,
@@ -1479,6 +1506,7 @@ async fn probe_remote_file(
         etag,
         last_modified,
         content_disposition_filename,
+        content_type,
     }))
 }
 
@@ -2001,6 +2029,7 @@ mod tests {
                 headers: RequestHeaders::default(),
                 suggested_filename: None,
                 tab_url: None,
+                organize_by_category: false,
             },
             tx,
             control_rx,
@@ -2083,6 +2112,7 @@ mod tests {
                 headers: RequestHeaders::default(),
                 suggested_filename: None,
                 tab_url: None,
+                organize_by_category: false,
             },
             tx1,
             control_rx1,
@@ -2168,6 +2198,7 @@ mod tests {
                 headers: RequestHeaders::default(),
                 suggested_filename: None,
                 tab_url: None,
+                organize_by_category: false,
             },
             tx,
             control_rx,
@@ -2219,6 +2250,7 @@ mod tests {
                 headers: RequestHeaders::default(),
                 suggested_filename: None,
                 tab_url: None,
+                organize_by_category: false,
             },
             tx,
             control_rx,
@@ -2271,6 +2303,7 @@ mod tests {
                 headers: RequestHeaders::default(),
                 suggested_filename: None,
                 tab_url: None,
+                organize_by_category: false,
             },
             tx,
             control_rx,
@@ -2381,6 +2414,7 @@ mod tests {
                 },
                 suggested_filename: Some("named-by-browser.bin".to_owned()),
                 tab_url: Some("https://portal.example/".to_owned()),
+                organize_by_category: false,
             },
             tx,
             control_rx,
@@ -2554,6 +2588,7 @@ mod tests {
                 },
                 suggested_filename: Some("recovered.bin".to_owned()),
                 tab_url: Some("https://portal.example/download".to_owned()),
+                organize_by_category: false,
             },
             tx,
             control_rx,
@@ -2583,6 +2618,53 @@ mod tests {
         assert_eq!(persisted.url, format!("http://{addr}/cdn/file.bin?sig=fresh"));
         assert_eq!(persisted.headers.cookie.as_deref(), Some("token=fresh-v2"));
         assert_eq!(persisted.headers.user_agent.as_deref(), Some("SpliceTest/1.0"));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn organizes_downloads_into_category_subfolders(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let payload = vec![b'K'; 128 * 1024];
+        let server = spawn_range_http_server(
+            payload.clone(),
+            true,
+            None,
+            Some("bundle.zip".to_owned()),
+            32 * 1024,
+            Duration::ZERO,
+        )
+        .await?;
+
+        let temp_dir = tempfile::tempdir()?;
+        let db = DownloadDb::open_in_memory()?;
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let (tx, _rx) = mpsc::channel(32);
+        let (_control_tx, control_rx) = watch::channel(ControlSignal::Running);
+
+        let result = download_file(
+            &client,
+            &db,
+            DownloadRequest {
+                download_id: "cat-zip-1".to_owned(),
+                url: format!("{}/bundle.zip", server.base_url),
+                output_dir: temp_dir.path().to_path_buf(),
+                max_segments: 2,
+                headers: RequestHeaders::default(),
+                suggested_filename: None,
+                tab_url: None,
+                organize_by_category: true,
+            },
+            tx,
+            control_rx,
+            None,
+        )
+        .await?;
+
+        assert_eq!(result.category, FileCategory::Compressed);
+        let expected_path = temp_dir.path().join("Compressed").join("bundle.zip");
+        assert_eq!(PathBuf::from(&result.output_path), expected_path);
+        assert_eq!(fs::read(&expected_path).await?, payload);
 
         Ok(())
     }

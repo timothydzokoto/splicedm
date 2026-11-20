@@ -1,6 +1,13 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { ArrowDownToLine, FolderCheck, Globe, Sparkles, Trash2 } from "lucide-react";
+import { CATEGORY_LABELS } from "./components/CategoryIcon";
+import { DownloadRow } from "./components/DownloadRow";
+import { MediaFormatModal } from "./components/MediaFormatModal";
+import { SettingsModal } from "./components/SettingsModal";
+import { Sidebar, type NavFilter } from "./components/Sidebar";
+import { TopBar } from "./components/TopBar";
 import type {
   BridgeStatus,
   BrowserHandoffEvent,
@@ -9,18 +16,18 @@ import type {
   DownloadItemState,
   DownloadRecord,
   DownloadResult,
+  FileCategory,
   MediaDownloadEvent,
   MediaDownloadResult,
-  MediaFormat,
   MediaInfo,
   RequestHeaders,
-  SegmentRecord,
   StreamKind,
 } from "./types/download";
-import { formatBytes, formatDuration, formatSpeed } from "./utils/format";
 import "./App.css";
 
-const SEGMENT_OPTIONS = [1, 4, 8, 16] as const;
+const ORGANIZE_STORAGE_KEY = "splicedm.organizeByCategory";
+const SEGMENTS_STORAGE_KEY = "splicedm.segmentCount";
+const THEME_STORAGE_KEY = "splicedm.theme";
 
 function extractErrorMessage(err: unknown): string {
   if (typeof err === "string") return err;
@@ -37,6 +44,7 @@ function recordToUiItem(rec: DownloadRecord): DownloadItemState {
   return {
     id: rec.id,
     kind: "http",
+    category: rec.category ?? "other",
     url: rec.url,
     fileName: rec.fileName,
     outputPath: rec.outputPath,
@@ -53,62 +61,47 @@ function recordToUiItem(rec: DownloadRecord): DownloadItemState {
   };
 }
 
-function segmentPercent(seg: SegmentRecord): number {
-  const total = seg.endByte - seg.startByte + 1;
-  if (total <= 0) return seg.completed ? 100 : 0;
-  return Math.min(100, (seg.downloadedBytes / total) * 100);
-}
-
-function streamKindLabel(kind: StreamKind): string {
-  switch (kind) {
-    case "youTube":
-      return "YouTube";
-    case "hls":
-      return "HLS (.m3u8)";
-    case "dash":
-      return "DASH (.mpd)";
-    case "videoSite":
-      return "Streaming Video";
-  }
-}
-
-function formatDurationSecs(secs: number | null): string | null {
-  if (secs === null || !Number.isFinite(secs) || secs <= 0) return null;
-  const total = Math.round(secs);
-  const h = Math.floor(total / 3600);
-  const m = Math.floor((total % 3600) / 60);
-  const s = total % 60;
-  if (h > 0) {
-    return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-  }
-  return `${m}:${String(s).padStart(2, "0")}`;
-}
-
-function describeMediaFormat(fmt: MediaFormat): string {
-  const parts: string[] = [fmt.resolution];
-  if (fmt.fps && fmt.fps >= 24) {
-    parts.push(`${Math.round(fmt.fps)}fps`);
-  }
-  parts.push(fmt.ext.toUpperCase());
-  if (fmt.needsAudioMerge) {
-    parts.push("video + ffmpeg audio merge");
-  } else if (fmt.hasVideo && fmt.hasAudio) {
-    parts.push("video+audio");
-  } else if (fmt.hasAudio) {
-    parts.push("audio");
-  }
-  if (fmt.filesizeApprox) {
-    parts.push(`~${formatBytes(fmt.filesizeApprox)}`);
-  } else if (fmt.tbrKbps) {
-    parts.push(`${Math.round(fmt.tbrKbps)} kbps`);
-  }
-  return `${parts.join(" · ")} [${fmt.formatId}]`;
+function isItemActive(item: DownloadItemState): boolean {
+  return (
+    item.status === "connecting" ||
+    item.status === "downloading" ||
+    item.status === "recovering" ||
+    item.status === "merging"
+  );
 }
 
 export default function App() {
   const [url, setUrl] = useState("");
   const [outputDir, setOutputDir] = useState("");
-  const [segmentCount, setSegmentCount] = useState<number>(8);
+  const [defaultDownloadDir, setDefaultDownloadDir] = useState("");
+  const [segmentCount, setSegmentCount] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem(SEGMENTS_STORAGE_KEY));
+      return [1, 4, 8, 16].includes(saved) ? saved : 8;
+    } catch {
+      return 8;
+    }
+  });
+  const [organizeByCategory, setOrganizeByCategory] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(ORGANIZE_STORAGE_KEY) !== "false";
+    } catch {
+      return true;
+    }
+  });
+  const [theme, setTheme] = useState<"dark" | "light">(() => {
+    try {
+      return localStorage.getItem(THEME_STORAGE_KEY) === "light" ? "light" : "dark";
+    } catch {
+      return "dark";
+    }
+  });
+
+  const [nav, setNav] = useState<NavFilter>({ kind: "status", value: "all" });
+  const [searchQuery, setSearchQuery] = useState("");
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
   const [downloads, setDownloads] = useState<DownloadItemState[]>([]);
   const [formError, setFormError] = useState<string | null>(null);
   const [bridgeStatus, setBridgeStatus] = useState<BridgeStatus | null>(null);
@@ -119,10 +112,40 @@ export default function App() {
   const [mediaHeaders, setMediaHeaders] = useState<RequestHeaders | null>(null);
   const [selectedFormatId, setSelectedFormatId] = useState<string>("");
 
+  const urlInputRef = useRef<HTMLInputElement | null>(null);
   const outputDirRef = useRef(outputDir);
   const segmentCountRef = useRef(segmentCount);
+  const organizeRef = useRef(organizeByCategory);
   outputDirRef.current = outputDir;
   segmentCountRef.current = segmentCount;
+  organizeRef.current = organizeByCategory;
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // Ignore storage errors.
+    }
+  }, [theme]);
+
+  function handleSegmentCountChange(next: number) {
+    setSegmentCount(next);
+    try {
+      localStorage.setItem(SEGMENTS_STORAGE_KEY, String(next));
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
+  function handleToggleOrganize(checked: boolean) {
+    setOrganizeByCategory(checked);
+    try {
+      localStorage.setItem(ORGANIZE_STORAGE_KEY, String(checked));
+    } catch {
+      // Ignore storage errors.
+    }
+  }
 
   const upsertDownload = useCallback(
     (id: string, updater: (prev: DownloadItemState | undefined) => DownloadItemState) => {
@@ -148,6 +171,7 @@ export default function App() {
             upsertDownload(downloadId, (prev) => ({
               id: downloadId,
               kind: "http",
+              category: message.data.category,
               url: message.data.url,
               fileName: message.data.fileName,
               outputPath: message.data.outputPath,
@@ -168,6 +192,7 @@ export default function App() {
               ...(prev ?? {
                 id: downloadId,
                 kind: "http",
+                category: "other",
                 url: "",
                 fileName: "Downloading...",
                 outputPath: null,
@@ -190,6 +215,7 @@ export default function App() {
               ...(prev ?? {
                 id: downloadId,
                 kind: "http",
+                category: "other",
                 url: "",
                 fileName: "Paused download",
                 outputPath: null,
@@ -211,7 +237,7 @@ export default function App() {
             upsertDownload(downloadId, (prev) => ({
               ...(prev as DownloadItemState),
               speedBps: 0,
-              stageLabel: `Refreshing CDN token (${message.data.attempt}/${message.data.maxAttempts})`,
+              stageLabel: `Refreshing token (${message.data.attempt}/${message.data.maxAttempts})`,
               status: "recovering",
               errorMessage: null,
             }));
@@ -221,6 +247,7 @@ export default function App() {
               ...(prev ?? {
                 id: downloadId,
                 kind: "http",
+                category: "other",
                 url: "",
                 fileName: "Completed",
                 totalBytes: message.data.bytesDownloaded,
@@ -243,6 +270,7 @@ export default function App() {
               ...(prev ?? {
                 id: downloadId,
                 kind: "http",
+                category: "other",
                 url: "",
                 fileName: "Cancelled",
                 outputPath: null,
@@ -264,6 +292,7 @@ export default function App() {
               ...(prev ?? {
                 id: downloadId,
                 kind: "http",
+                category: "other",
                 url: "",
                 fileName: "Failed download",
                 outputPath: null,
@@ -296,6 +325,7 @@ export default function App() {
             upsertDownload(downloadId, (prev) => ({
               id: downloadId,
               kind: "media",
+              category: message.data.category,
               url: message.data.url,
               fileName: message.data.title,
               outputPath: prev?.outputPath ?? null,
@@ -306,7 +336,7 @@ export default function App() {
               supportsRanges: false,
               segmentCount: 1,
               segments: [],
-              stageLabel: message.data.needsAudioMerge ? "Downloading video" : "Downloading stream",
+              stageLabel: message.data.needsAudioMerge ? "yt-dlp · video" : "yt-dlp · stream",
               status: "downloading",
               errorMessage: null,
             }));
@@ -331,7 +361,7 @@ export default function App() {
               ...(prev as DownloadItemState),
               fileName: message.data.outputFileName,
               speedBps: 0,
-              stageLabel: "ffmpeg · merging streams",
+              stageLabel: "ffmpeg · merge",
               status: "merging",
             }));
             break;
@@ -340,6 +370,7 @@ export default function App() {
               ...(prev as DownloadItemState),
               fileName: message.data.fileName,
               outputPath: message.data.outputPath,
+              category: message.data.category,
               bytesDownloaded: message.data.bytesDownloaded,
               totalBytes: message.data.bytesDownloaded,
               elapsedMs: message.data.elapsedMs,
@@ -389,8 +420,9 @@ export default function App() {
       upsertDownload(downloadId, () => ({
         id: downloadId,
         kind: "http",
+        category: "other",
         url: targetUrl,
-        fileName: options?.suggestedFilename || "Probing server (HEAD)...",
+        fileName: options?.suggestedFilename || "Probing server...",
         outputPath: null,
         totalBytes: null,
         bytesDownloaded: 0,
@@ -413,12 +445,14 @@ export default function App() {
           headers: options?.headers ?? null,
           suggestedFilename: options?.suggestedFilename ?? null,
           tabUrl: options?.tabUrl ?? null,
+          organizeByCategory: organizeRef.current,
           onEvent,
         });
         upsertDownload(downloadId, (prev) => ({
           ...(prev ?? {
             id: downloadId,
             kind: "http",
+            category: result.category,
             url: targetUrl,
             totalBytes: result.bytesDownloaded,
             segments: [],
@@ -426,6 +460,7 @@ export default function App() {
           }),
           fileName: result.fileName,
           outputPath: result.outputPath,
+          category: result.category,
           bytesDownloaded: result.bytesDownloaded,
           elapsedMs: result.elapsedMs,
           segmentCount: result.segmentCount,
@@ -490,7 +525,10 @@ export default function App() {
 
   useEffect(() => {
     invoke<string>("get_default_download_dir")
-      .then((dir) => setOutputDir(dir))
+      .then((dir) => {
+        setDefaultDownloadDir(dir);
+        setOutputDir(dir);
+      })
       .catch(() => {});
 
     invoke<DownloadRecord[]>("list_downloads")
@@ -530,6 +568,34 @@ export default function App() {
     };
   }, [handleInspectMedia, triggerHttpDownload]);
 
+  // Global paste-to-URL and Escape modal dismissal.
+  useEffect(() => {
+    function onPaste(e: ClipboardEvent) {
+      const activeTag = document.activeElement?.tagName.toLowerCase();
+      if (activeTag === "input" || activeTag === "textarea") return;
+      const text = e.clipboardData?.getData("text/plain")?.trim();
+      if (text && /^https?:\/\//i.test(text)) {
+        e.preventDefault();
+        setUrl(text);
+        urlInputRef.current?.focus();
+      }
+    }
+
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        setSettingsOpen(false);
+        setMediaInfo(null);
+      }
+    }
+
+    window.addEventListener("paste", onPaste);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("paste", onPaste);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, []);
+
   useEffect(() => {
     const trimmed = url.trim();
     if (!trimmed) {
@@ -540,9 +606,7 @@ export default function App() {
     let cancelled = false;
     invoke<StreamKind | null>("detect_stream_url", { url: trimmed })
       .then((kind) => {
-        if (!cancelled) {
-          setDetectedStream(kind);
-        }
+        if (!cancelled) setDetectedStream(kind);
       })
       .catch(() => {
         if (!cancelled) setDetectedStream(null);
@@ -557,12 +621,15 @@ export default function App() {
     if (!mediaInfo) return;
 
     const chosen = mediaInfo.formats.find((f) => f.formatId === selectedFormatId);
+    const isAudioOnly = Boolean(chosen && !chosen.hasVideo && chosen.hasAudio);
+    const initialCategory: FileCategory = isAudioOnly ? "audio" : "video";
     const downloadId = crypto.randomUUID();
     const onEvent = attachMediaEventChannel(downloadId);
 
     upsertDownload(downloadId, () => ({
       id: downloadId,
       kind: "media",
+      category: initialCategory,
       url: mediaInfo.url,
       fileName: mediaInfo.title,
       outputPath: null,
@@ -595,6 +662,8 @@ export default function App() {
         title: targetInfo.title,
         preferredExt: chosen?.ext ?? null,
         headers: targetHeaders,
+        isAudioOnly,
+        organizeByCategory,
         onEvent,
       });
 
@@ -602,11 +671,12 @@ export default function App() {
         ...(prev as DownloadItemState),
         fileName: result.fileName,
         outputPath: result.outputPath,
+        category: result.category,
         bytesDownloaded: result.bytesDownloaded,
         totalBytes: result.bytesDownloaded,
         elapsedMs: result.elapsedMs,
         speedBps: 0,
-        stageLabel: result.mergedWithFfmpeg ? "yt-dlp + ffmpeg merged" : "yt-dlp stream",
+        stageLabel: result.mergedWithFfmpeg ? "yt-dlp + ffmpeg" : "yt-dlp",
         status: "completed",
         errorMessage: null,
       }));
@@ -714,10 +784,17 @@ export default function App() {
       setDownloads((prev) => prev.filter((d) => d.id !== item.id));
       return;
     }
-
     try {
       await invoke("delete_download", { downloadId: item.id });
       setDownloads((prev) => prev.filter((d) => d.id !== item.id));
+    } catch (err) {
+      setFormError(extractErrorMessage(err));
+    }
+  }
+
+  async function handleRevealInFolder(path: string) {
+    try {
+      await invoke("reveal_in_folder", { path });
     } catch (err) {
       setFormError(extractErrorMessage(err));
     }
@@ -734,355 +811,283 @@ export default function App() {
     }
   }
 
-  const finishedCount = downloads.filter(
-    (d) => d.status === "completed" || d.status === "cancelled",
-  ).length;
+  function handlePauseAll() {
+    downloads
+      .filter(
+        (d) =>
+          d.kind === "http" &&
+          d.supportsRanges &&
+          (d.status === "downloading" || d.status === "recovering"),
+      )
+      .forEach((d) => {
+        void handlePause(d.id);
+      });
+  }
+
+  function handleResumeAll() {
+    downloads
+      .filter(
+        (d) =>
+          d.kind === "http" &&
+          d.supportsRanges &&
+          d.segments.length > 0 &&
+          d.status === "paused",
+      )
+      .forEach((d) => {
+        void handleResume(d.id);
+      });
+  }
+
+  function toggleExpand(id: string) {
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  }
+
+  const stats = useMemo(() => {
+    const categoryCounts: Record<FileCategory, number> = {
+      video: 0,
+      audio: 0,
+      programs: 0,
+      compressed: 0,
+      documents: 0,
+      images: 0,
+      other: 0,
+    };
+    let activeCount = 0;
+    let pausedCount = 0;
+    let completedCount = 0;
+    let finishedCount = 0;
+    let aggregateSpeedBps = 0;
+    let canPauseAll = false;
+    let canResumeAll = false;
+
+    for (const item of downloads) {
+      categoryCounts[item.category] = (categoryCounts[item.category] ?? 0) + 1;
+      if (isItemActive(item)) {
+        activeCount += 1;
+        if (item.status === "downloading") {
+          aggregateSpeedBps += item.speedBps;
+        }
+        if (
+          item.kind === "http" &&
+          item.supportsRanges &&
+          (item.status === "downloading" || item.status === "recovering")
+        ) {
+          canPauseAll = true;
+        }
+      } else if (item.status === "paused") {
+        pausedCount += 1;
+        if (item.kind === "http" && item.supportsRanges && item.segments.length > 0) {
+          canResumeAll = true;
+        }
+      } else if (item.status === "completed") {
+        completedCount += 1;
+        finishedCount += 1;
+      } else if (item.status === "cancelled") {
+        finishedCount += 1;
+      }
+    }
+
+    return {
+      categoryCounts,
+      activeCount,
+      pausedCount,
+      completedCount,
+      finishedCount,
+      aggregateSpeedBps,
+      canPauseAll,
+      canResumeAll,
+    };
+  }, [downloads]);
+
+  const visibleDownloads = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return downloads.filter((item) => {
+      if (nav.kind === "category" && item.category !== nav.value) {
+        return false;
+      }
+      if (nav.kind === "status") {
+        if (nav.value === "active" && !isItemActive(item)) return false;
+        if (nav.value === "paused" && item.status !== "paused") return false;
+        if (nav.value === "completed" && item.status !== "completed") return false;
+      }
+      if (q) {
+        return (
+          item.fileName.toLowerCase().includes(q) ||
+          item.url.toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [downloads, nav, searchQuery]);
+
+  const viewTitle =
+    nav.kind === "category"
+      ? CATEGORY_LABELS[nav.value]
+      : nav.value === "all"
+        ? "All Downloads"
+        : nav.value === "active"
+          ? "Active Transfers"
+          : nav.value === "paused"
+            ? "Paused Downloads"
+            : "Completed";
 
   return (
-    <main className="container">
-      <header className="header">
-        <div>
-          <h1>SpliceDM</h1>
-          <p className="subtitle">
-            Cross-Platform Multi-Segment Download Manager · Sidecars · Smart CDN Recovery
-          </p>
-        </div>
-        <div className="header-pills">
-          {bridgeStatus?.running && (
-            <span
-              className={
-                bridgeStatus.extensionConnected ? "pill-bridge" : "pill-bridge-idle"
-              }
-              title={`Native Messaging bridge listening on 127.0.0.1:${bridgeStatus.port}`}
-            >
-              {bridgeStatus.extensionConnected
-                ? "Chrome Recovery Live"
-                : "Browser Bridge Ready"}
-            </span>
-          )}
-          <span className="pill-count">{downloads.length} items</span>
-        </div>
-      </header>
+    <div className="app-shell">
+      <Sidebar
+        nav={nav}
+        onSelectNav={setNav}
+        totalCount={downloads.length}
+        activeCount={stats.activeCount}
+        pausedCount={stats.pausedCount}
+        completedCount={stats.completedCount}
+        categoryCounts={stats.categoryCounts}
+        aggregateSpeedBps={stats.aggregateSpeedBps}
+        bridgeStatus={bridgeStatus}
+      />
 
-      <form className="card form" onSubmit={handleFormSubmit}>
-        <label className="field">
-          <div className="field-label-row">
-            <span>Download or Stream URL</span>
-            {detectedStream && (
-              <span className="stream-pill">
-                Detected: {streamKindLabel(detectedStream)}
+      <div className="workspace">
+        <TopBar
+          url={url}
+          onUrlChange={setUrl}
+          urlInputRef={urlInputRef}
+          detectedStream={detectedStream}
+          inspecting={inspecting}
+          onSubmit={handleFormSubmit}
+          onForceInspect={() => void handleInspectMedia()}
+          searchQuery={searchQuery}
+          onSearchChange={setSearchQuery}
+          canPauseAll={stats.canPauseAll}
+          canResumeAll={stats.canResumeAll}
+          onPauseAll={handlePauseAll}
+          onResumeAll={handleResumeAll}
+          theme={theme}
+          onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+          onOpenSettings={() => setSettingsOpen(true)}
+        />
+
+        <main className="workspace-content">
+          {formError && (
+            <div className="banner-error" role="alert">
+              <span>{formError}</span>
+              <button
+                type="button"
+                className="banner-dismiss"
+                onClick={() => setFormError(null)}
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          <div className="section-bar">
+            <div className="section-heading">
+              <h1>{viewTitle}</h1>
+              <span className="section-count">{visibleDownloads.length}</span>
+            </div>
+
+            <div className="section-meta">
+              <span className="section-hint" title={outputDir}>
+                {organizeByCategory ? "Auto-sorted" : "Flat folder"} · {segmentCount}x
               </span>
-            )}
+              {stats.finishedCount > 0 && (
+                <button
+                  type="button"
+                  className="btn-subtle"
+                  onClick={handleClearFinished}
+                >
+                  <Trash2 size={12} />
+                  Clear Finished
+                </button>
+              )}
+            </div>
           </div>
-          <input
-            type="url"
-            placeholder="Direct file URL, YouTube link, HLS (.m3u8), or DASH (.mpd)"
-            value={url}
-            onChange={(e) => setUrl(e.target.value)}
-            required
-          />
-        </label>
 
-        <div className="form-row">
-          <label className="field field-grow">
-            <span>Save Directory</span>
-            <input
-              type="text"
-              placeholder="Default system Downloads folder"
-              value={outputDir}
-              onChange={(e) => setOutputDir(e.target.value)}
-            />
-          </label>
-
-          <label className="field field-segments">
-            <span>HTTP Segments</span>
-            <select
-              value={segmentCount}
-              onChange={(e) => setSegmentCount(Number(e.target.value))}
-              disabled={Boolean(detectedStream)}
-            >
-              {SEGMENT_OPTIONS.map((n) => (
-                <option key={n} value={n}>
-                  {n} {n === 1 ? "stream" : "parallel"}
-                </option>
+          {visibleDownloads.length === 0 ? (
+            <div className="empty-panel">
+              <div className="empty-icon">
+                <ArrowDownToLine size={24} />
+              </div>
+              <h2>
+                {downloads.length === 0 ? "Ready for your first download" : "No matching downloads"}
+              </h2>
+              <p>
+                {downloads.length === 0
+                  ? "Paste any direct link, YouTube URL, or HLS/DASH stream above (or press Ctrl+V anywhere)."
+                  : "Try switching categories or clearing your search filter."}
+              </p>
+              {downloads.length === 0 && (
+                <div className="empty-chips">
+                  <span>
+                    <ArrowDownToLine size={12} /> {segmentCount}-segment parallel HTTP
+                  </span>
+                  <span>
+                    <Sparkles size={12} /> yt-dlp + ffmpeg sidecars
+                  </span>
+                  <span>
+                    <FolderCheck size={12} /> Auto-sorted category folders
+                  </span>
+                  <span>
+                    <Globe size={12} /> Browser interception &amp; 403 recovery
+                  </span>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="downloads-stack" aria-live="polite">
+              {visibleDownloads.map((item) => (
+                <DownloadRow
+                  key={item.id}
+                  item={item}
+                  expanded={expandedIds.has(item.id)}
+                  onToggleExpand={() => toggleExpand(item.id)}
+                  onPause={() => void handlePause(item.id)}
+                  onResume={() => void handleResume(item.id)}
+                  onCancel={() => void handleCancel(item.id)}
+                  onReveal={(path) => void handleRevealInFolder(path)}
+                  onDelete={() => void handleDelete(item)}
+                />
               ))}
-            </select>
-          </label>
-        </div>
-
-        <div className="actions">
-          <button
-            type="submit"
-            className="btn-primary"
-            disabled={!url.trim() || inspecting}
-          >
-            {inspecting
-              ? "Inspecting Formats..."
-              : detectedStream
-                ? "Inspect Stream Formats"
-                : "Start Download"}
-          </button>
-
-          {!detectedStream && url.trim() && (
-            <button
-              type="button"
-              className="btn-secondary"
-              onClick={() => handleInspectMedia()}
-              disabled={inspecting}
-            >
-              Inspect as Media Stream
-            </button>
+            </div>
           )}
-        </div>
-
-        {formError && (
-          <p className="error-box" role="alert">
-            {formError}
-          </p>
-        )}
-      </form>
+        </main>
+      </div>
 
       {mediaInfo && (
-        <section className="card media-picker">
-          <div className="media-header">
-            <div>
-              <span className="stream-pill">{streamKindLabel(mediaInfo.streamKind)}</span>
-              {mediaHeaders?.cookie && (
-                <span className="pill-auth">Browser Cookies Attached</span>
-              )}
-              <h2 className="media-title">{mediaInfo.title}</h2>
-              <p className="media-meta">
-                {[mediaInfo.uploader, formatDurationSecs(mediaInfo.durationSecs)]
-                  .filter(Boolean)
-                  .join(" · ") || mediaInfo.url}
-              </p>
-            </div>
-            <button
-              type="button"
-              className="btn-ghost"
-              onClick={() => {
-                setMediaInfo(null);
-                setMediaHeaders(null);
-              }}
-            >
-              Close
-            </button>
-          </div>
-
-          <label className="field">
-            <span>Select Quality Format ({mediaInfo.formats.length} available)</span>
-            <select
-              value={selectedFormatId}
-              onChange={(e) => setSelectedFormatId(e.target.value)}
-            >
-              {mediaInfo.formats.length === 0 ? (
-                <option value="best">Best available stream</option>
-              ) : (
-                mediaInfo.formats.map((fmt) => (
-                  <option key={fmt.formatId} value={fmt.formatId}>
-                    {describeMediaFormat(fmt)}
-                  </option>
-                ))
-              )}
-            </select>
-          </label>
-
-          <div className="actions">
-            <button
-              type="button"
-              className="btn-primary"
-              onClick={handleStartMediaDownload}
-            >
-              Download &amp; Merge Stream
-            </button>
-          </div>
-        </section>
+        <MediaFormatModal
+          mediaInfo={mediaInfo}
+          headers={mediaHeaders}
+          selectedFormatId={selectedFormatId}
+          onSelectFormat={setSelectedFormatId}
+          onConfirm={() => void handleStartMediaDownload()}
+          onClose={() => {
+            setMediaInfo(null);
+            setMediaHeaders(null);
+          }}
+        />
       )}
 
-      <section className="downloads-list" aria-live="polite">
-        {finishedCount > 0 && (
-          <div className="list-toolbar">
-            <span className="toolbar-label">Downloads</span>
-            <button
-              type="button"
-              className="btn-ghost btn-sm"
-              onClick={handleClearFinished}
-            >
-              Clear Finished ({finishedCount})
-            </button>
-          </div>
-        )}
-        {downloads.length === 0 ? (
-          <div className="card empty-state">
-            No downloads yet. Paste a URL above or trigger a download in Chrome with the SpliceDM
-            extension enabled.
-          </div>
-        ) : (
-          downloads.map((item) => {
-            const isActive =
-              item.status === "connecting" ||
-              item.status === "downloading" ||
-              item.status === "recovering" ||
-              item.status === "merging";
-            const canPause =
-              item.kind === "http" &&
-              (item.status === "downloading" || item.status === "recovering") &&
-              item.supportsRanges;
-            const canResume =
-              item.kind === "http" &&
-              (item.status === "paused" || item.status === "failed") &&
-              item.supportsRanges &&
-              item.segments.length > 0;
-
-            const progressPercent =
-              item.status === "merging"
-                ? null
-                : item.totalBytes && item.totalBytes > 0
-                  ? Math.min(100, (item.bytesDownloaded / item.totalBytes) * 100)
-                  : null;
-
-            return (
-              <article key={item.id} className="card download-item">
-                <div className="item-header">
-                  <div className="item-title-group">
-                    <strong className="filename" title={item.fileName}>
-                      {item.fileName}
-                    </strong>
-                    <span className="mode-tag">
-                      {item.status === "recovering" && item.stageLabel
-                        ? item.stageLabel
-                        : item.kind === "media"
-                          ? item.stageLabel ?? "yt-dlp"
-                          : item.supportsRanges
-                            ? `${item.segmentCount} segments`
-                            : "Single stream"}
-                    </span>
-                  </div>
-                  <span className={`badge badge-${item.status}`}>{item.status}</span>
-                </div>
-
-                <div
-                  className="progress-track"
-                  role="progressbar"
-                  aria-valuenow={progressPercent ?? undefined}
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                >
-                  <div
-                    className={`progress-fill ${progressPercent === null && isActive ? "indeterminate" : ""}`}
-                    style={{
-                      width:
-                        progressPercent !== null
-                          ? `${progressPercent}%`
-                          : item.status === "completed"
-                            ? "100%"
-                            : "35%",
-                    }}
-                  />
-                </div>
-
-                {item.kind === "http" && item.segments.length > 1 && (
-                  <div className="segment-grid" aria-label="Per-segment progress">
-                    {item.segments.map((seg) => {
-                      const pct = segmentPercent(seg);
-                      return (
-                        <div
-                          key={seg.segmentIndex}
-                          className="segment-cell"
-                          title={`Segment #${seg.segmentIndex + 1}: ${pct.toFixed(1)}%`}
-                        >
-                          <div
-                            className={`segment-fill ${seg.completed ? "segment-done" : ""}`}
-                            style={{ width: `${pct}%` }}
-                          />
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-
-                <div className="metrics">
-                  <span>
-                    {item.status === "merging"
-                      ? "Merging video & audio with ffmpeg..."
-                      : item.status === "recovering"
-                        ? "Token expired (403) — requesting fresh cookies from Chrome..."
-                        : `${formatBytes(item.bytesDownloaded)}${
-                            item.totalBytes !== null
-                              ? ` / ${formatBytes(item.totalBytes)}${
-                                  progressPercent !== null
-                                    ? ` (${progressPercent.toFixed(1)}%)`
-                                    : ""
-                                }`
-                              : " downloaded"
-                          }`}
-                  </span>
-                  <span>
-                    {item.status === "downloading"
-                      ? formatSpeed(item.speedBps)
-                      : item.elapsedMs !== null
-                        ? `Finished in ${formatDuration(item.elapsedMs)}`
-                        : ""}
-                  </span>
-                </div>
-
-                <div className="item-footer">
-                  <div className="item-actions">
-                    {canPause && (
-                      <button
-                        type="button"
-                        className="btn-secondary"
-                        onClick={() => handlePause(item.id)}
-                      >
-                        Pause
-                      </button>
-                    )}
-                    {canResume && (
-                      <button
-                        type="button"
-                        className="btn-primary"
-                        onClick={() => handleResume(item.id)}
-                      >
-                        Resume
-                      </button>
-                    )}
-                    {isActive && (
-                      <button
-                        type="button"
-                        className="btn-danger"
-                        onClick={() => handleCancel(item.id)}
-                      >
-                        Cancel
-                      </button>
-                    )}
-                    {!isActive && (
-                      <button
-                        type="button"
-                        className="btn-ghost"
-                        onClick={() => handleDelete(item)}
-                      >
-                        Remove
-                      </button>
-                    )}
-                  </div>
-
-                  {item.outputPath && item.status === "completed" && (
-                    <span className="saved-path" title={item.outputPath}>
-                      <code>{item.outputPath}</code>
-                    </span>
-                  )}
-                </div>
-
-                {item.errorMessage && item.status === "failed" && (
-                  <p className="error-box" role="alert">
-                    {item.errorMessage}
-                  </p>
-                )}
-              </article>
-            );
-          })
-        )}
-      </section>
-    </main>
+      {settingsOpen && (
+        <SettingsModal
+          outputDir={outputDir}
+          defaultDownloadDir={defaultDownloadDir}
+          onOutputDirChange={setOutputDir}
+          segmentCount={segmentCount}
+          onSegmentCountChange={handleSegmentCountChange}
+          organizeByCategory={organizeByCategory}
+          onToggleOrganize={handleToggleOrganize}
+          theme={theme}
+          onThemeChange={setTheme}
+          onClose={() => setSettingsOpen(false)}
+        />
+      )}
+    </div>
   );
 }

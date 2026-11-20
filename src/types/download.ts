@@ -21,6 +21,15 @@ export interface BridgeStatus {
   extensionConnected: boolean;
 }
 
+export type FileCategory =
+  | "video"
+  | "audio"
+  | "programs"
+  | "compressed"
+  | "documents"
+  | "images"
+  | "other";
+
 export interface SegmentRecord {
   segmentIndex: number;
   startByte: number;
@@ -48,6 +57,7 @@ export interface DownloadRecord {
   segmentCount: number;
   etag: string | null;
   lastModified: string | null;
+  category: FileCategory;
   status: PersistedStatus;
   errorMessage: string | null;
   createdAt: number;
@@ -92,6 +102,7 @@ export type DownloadEvent =
         url: string;
         fileName: string;
         outputPath: string;
+        category: FileCategory;
         totalBytes: number | null;
         bytesDownloaded: number;
         supportsRanges: boolean;
@@ -159,6 +170,7 @@ export type MediaDownloadEvent =
         title: string;
         formatId: string;
         needsAudioMerge: boolean;
+        category: FileCategory;
       };
     }
   | {
@@ -184,6 +196,7 @@ export type MediaDownloadEvent =
         downloadId: string;
         fileName: string;
         outputPath: string;
+        category: FileCategory;
         bytesDownloaded: number;
         elapsedMs: number;
       };
@@ -206,6 +219,7 @@ export interface DownloadResult {
   downloadId: string;
   fileName: string;
   outputPath: string;
+  category: FileCategory;
   bytesDownloaded: number;
   elapsedMs: number;
   segmentCount: number;
@@ -216,6 +230,7 @@ export interface MediaDownloadResult {
   downloadId: string;
   fileName: string;
   outputPath: string;
+  category: FileCategory;
   bytesDownloaded: number;
   elapsedMs: number;
   mergedWithFfmpeg: boolean;
@@ -231,6 +246,7 @@ export type UiDownloadStatus = "connecting" | "recovering" | "merging" | Persist
 export interface DownloadItemState {
   id: string;
   kind: "http" | "media";
+  category: FileCategory;
   url: string;
   fileName: string;
   outputPath: string | null;
