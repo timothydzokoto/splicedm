@@ -18,6 +18,7 @@ export interface BridgeStatus {
   running: boolean;
   port: number;
   configPath: string;
+  extensionConnected: boolean;
 }
 
 export interface SegmentRecord {
@@ -115,6 +116,15 @@ export type DownloadEvent =
         bytesDownloaded: number;
         totalBytes: number | null;
         segments: SegmentRecord[];
+      };
+    }
+  | {
+      event: "recovering";
+      data: {
+        downloadId: string;
+        attempt: number;
+        maxAttempts: number;
+        reason: string;
       };
     }
   | {
@@ -216,7 +226,7 @@ export interface DownloadErrorPayload {
   message: string;
 }
 
-export type UiDownloadStatus = "connecting" | "merging" | PersistedStatus;
+export type UiDownloadStatus = "connecting" | "recovering" | "merging" | PersistedStatus;
 
 export interface DownloadItemState {
   id: string;

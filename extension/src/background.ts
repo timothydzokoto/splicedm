@@ -10,10 +10,134 @@ import type {
 
 const NATIVE_HOST_NAME = "com.splicedm.host";
 const STORAGE_INTERCEPT_KEY = "interceptEnabled";
+const RECONNECT_ALARM = "splicedm-reconnect";
 const MAX_STREAMS_PER_TAB = 25;
 
 // Ephemeral cache of outgoing request headers keyed by Chrome webRequest `requestId`.
 const pendingRequestHeaders = new Map<string, RequestHeaders>();
+
+// Persistent bidirectional Native Messaging port for Milestone 5 CDN Auto-Recovery.
+let recoveryPort: chrome.runtime.Port | null = null;
+let recoverySubscribed = false;
+
+function ensureRecoverySubscription(): void {
+  if (recoveryPort) return;
+
+  try {
+    const port = chrome.runtime.connectNative(NATIVE_HOST_NAME);
+    recoveryPort = port;
+    recoverySubscribed = false;
+
+    port.onMessage.addListener((raw: unknown) => {
+      const msg = raw as NativeResponse;
+      if (msg.type === "subscribed") {
+        recoverySubscribed = true;
+      } else if (msg.type === "refreshCredentials") {
+        void handleCredentialRefreshRequest(
+          port,
+          msg.requestId,
+          msg.url,
+          msg.tabUrl,
+        );
+      } else if (msg.type === "error" && msg.code === "APP_NOT_RUNNING") {
+        recoverySubscribed = false;
+        try {
+          port.disconnect();
+        } catch {
+          // Already closed.
+        }
+        if (recoveryPort === port) {
+          recoveryPort = null;
+        }
+      }
+    });
+
+    port.onDisconnect.addListener(() => {
+      // Read chrome.runtime.lastError to silence unchecked disconnect warnings when desktop is closed.
+      void chrome.runtime.lastError;
+      if (recoveryPort === port) {
+        recoveryPort = null;
+        recoverySubscribed = false;
+      }
+    });
+
+    const subReq: NativeRequest = { type: "subscribe" };
+    port.postMessage(subReq);
+  } catch {
+    recoveryPort = null;
+    recoverySubscribed = false;
+  }
+}
+
+async function handleCredentialRefreshRequest(
+  port: chrome.runtime.Port,
+  requestId: string,
+  url: string,
+  tabUrl?: string,
+): Promise<void> {
+  try {
+    const urlCookies = await collectCookiesForUrl(url);
+    let mergedCookie = urlCookies;
+
+    // If the originating page URL is provided and has additional cookies on the same site,
+    // fall back to it when the CDN URL itself carries no cookies.
+    if (!mergedCookie && tabUrl) {
+      mergedCookie = await collectCookiesForUrl(tabUrl);
+    }
+
+    let referer = tabUrl;
+    if (!referer) {
+      try {
+        referer = new URL(url).origin + "/";
+      } catch {
+        referer = undefined;
+      }
+    }
+
+    const reply: NativeRequest = {
+      type: "credentialRefreshResponse",
+      requestId,
+      headers: {
+        cookie: mergedCookie,
+        userAgent: navigator.userAgent,
+        referer,
+      },
+    };
+    port.postMessage(reply);
+  } catch (err) {
+    const reply: NativeRequest = {
+      type: "credentialRefreshResponse",
+      requestId,
+      headers: {},
+      error: err instanceof Error ? err.message : String(err),
+    };
+    try {
+      port.postMessage(reply);
+    } catch {
+      // Port disconnected.
+    }
+  }
+}
+
+// Keepalive alarm ensures the MV3 service worker re-attaches when SpliceDM desktop starts.
+chrome.runtime.onInstalled.addListener(() => {
+  void chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: 1 });
+  ensureRecoverySubscription();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  void chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: 1 });
+  ensureRecoverySubscription();
+});
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === RECONNECT_ALARM) {
+    ensureRecoverySubscription();
+  }
+});
+
+// Attempt immediate subscription on service worker wake.
+ensureRecoverySubscription();
 
 function sendNative(request: NativeRequest): Promise<NativeResponse> {
   return new Promise((resolve, reject) => {
@@ -117,6 +241,9 @@ async function handleCreatedDownload(item: chrome.downloads.DownloadItem): Promi
     return;
   }
 
+  // Ensure the reverse recovery channel is live for this download too.
+  ensureRecoverySubscription();
+
   const cookie = await collectCookiesForUrl(targetUrl);
   const handoff: BrowserHandoff = {
     url: targetUrl,
@@ -126,6 +253,7 @@ async function handleCreatedDownload(item: chrome.downloads.DownloadItem): Promi
       userAgent: navigator.userAgent,
       referer: item.referrer || undefined,
     },
+    tabUrl: item.referrer || undefined,
     isMediaStream: false,
   };
 
@@ -143,7 +271,6 @@ async function handleCreatedDownload(item: chrome.downloads.DownloadItem): Promi
         // Ignore if download completed before cancel arrived.
       }
     }
-    // If desktop app is offline (response.type === "error"), allow Chrome to proceed normally.
   } catch {
     // Native host not installed or unreachable: never block Chrome's fallback download.
   }
@@ -264,12 +391,15 @@ chrome.runtime.onMessage.addListener((message: PopupRequest, _sender, sendRespon
 async function handlePopupMessage(message: PopupRequest): Promise<unknown> {
   switch (message.type) {
     case "getPopupState": {
+      ensureRecoverySubscription();
+
       const interceptEnabled = await isInterceptEnabled();
       const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
       const activeTabId = activeTab?.id ?? null;
       const streams = activeTabId !== null ? await getTabStreams(activeTabId) : [];
 
       let desktopConnected = false;
+      let recoveryActive = recoverySubscribed;
       let desktopVersion: string | undefined;
       let nativeError: string | undefined;
 
@@ -277,6 +407,7 @@ async function handlePopupMessage(message: PopupRequest): Promise<unknown> {
         const pong = await sendNative({ type: "ping" });
         if (pong.type === "pong") {
           desktopConnected = pong.desktopConnected;
+          recoveryActive = recoverySubscribed || Boolean(pong.extensionSubscribed);
           desktopVersion = pong.version;
         } else if (pong.type === "error") {
           nativeError = pong.message;
@@ -288,6 +419,7 @@ async function handlePopupMessage(message: PopupRequest): Promise<unknown> {
       const state: PopupStateResponse = {
         interceptEnabled,
         desktopConnected,
+        recoveryActive,
         desktopVersion,
         nativeError,
         activeTabId,
@@ -304,6 +436,7 @@ async function handlePopupMessage(message: PopupRequest): Promise<unknown> {
     }
 
     case "handoffUrl": {
+      ensureRecoverySubscription();
       const cookie = message.headers?.cookie ?? (await collectCookiesForUrl(message.url));
       const headers: RequestHeaders = {
         cookie,

@@ -7,6 +7,7 @@ pub mod protocol;
 mod state;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -16,8 +17,8 @@ use uuid::Uuid;
 use crate::bridge::{BridgeServer, BridgeStatus, BrowserHandoffEvent};
 use crate::db::{DownloadRecord, PersistedStatus};
 use crate::downloader::{
-    download_file, resume_download as engine_resume_download, DownloadEvent, DownloadRequest,
-    DownloadResult, DEFAULT_SEGMENT_COUNT,
+    download_file, resume_download as engine_resume_download, CredentialRefresher, DownloadEvent,
+    DownloadRequest, DownloadResult, DEFAULT_SEGMENT_COUNT,
 };
 use crate::error::DownloadError;
 use crate::media::{
@@ -134,12 +135,14 @@ async fn list_downloads(
 async fn start_download(
     app: AppHandle,
     state: State<'_, DownloadManagerState>,
+    bridge: State<'_, BridgeServer>,
     url: String,
     output_dir: Option<String>,
     download_id: Option<String>,
     segments: Option<u32>,
     headers: Option<RequestHeaders>,
     suggested_filename: Option<String>,
+    tab_url: Option<String>,
     on_event: Channel<DownloadEvent>,
 ) -> Result<DownloadResult, DownloadError> {
     let resolved_dir = match output_dir.map(|d| d.trim().to_owned()) {
@@ -156,6 +159,7 @@ async fn start_download(
     };
 
     let control_rx = state.register_download(id.clone()).await?;
+    let refresher: Arc<dyn CredentialRefresher> = bridge.broker();
 
     let (progress_tx, mut progress_rx) = mpsc::channel::<DownloadEvent>(128);
     let forwarder = tokio::spawn(async move {
@@ -176,9 +180,11 @@ async fn start_download(
             max_segments: segments.unwrap_or(DEFAULT_SEGMENT_COUNT),
             headers: headers.unwrap_or_default(),
             suggested_filename,
+            tab_url,
         },
         progress_tx,
         control_rx,
+        Some(refresher),
     )
     .await;
 
@@ -191,10 +197,12 @@ async fn start_download(
 #[tauri::command]
 async fn resume_download(
     state: State<'_, DownloadManagerState>,
+    bridge: State<'_, BridgeServer>,
     download_id: String,
     on_event: Channel<DownloadEvent>,
 ) -> Result<DownloadResult, DownloadError> {
     let control_rx = state.register_download(download_id.clone()).await?;
+    let refresher: Arc<dyn CredentialRefresher> = bridge.broker();
 
     let (progress_tx, mut progress_rx) = mpsc::channel::<DownloadEvent>(128);
     let forwarder = tokio::spawn(async move {
@@ -211,6 +219,7 @@ async fn resume_download(
         download_id.clone(),
         progress_tx,
         control_rx,
+        Some(refresher),
     )
     .await;
 
@@ -254,6 +263,31 @@ async fn delete_download(
     Ok(())
 }
 
+#[tauri::command]
+async fn clear_finished_downloads(
+    state: State<'_, DownloadManagerState>,
+) -> Result<u32, DownloadError> {
+    let all = state.db().list_downloads().await?;
+    let mut removed: u32 = 0;
+
+    for rec in all {
+        if matches!(
+            rec.status,
+            PersistedStatus::Completed | PersistedStatus::Cancelled
+        ) && !state.is_active(&rec.id).await
+        {
+            if let Some(deleted) = state.db().delete_download(rec.id).await? {
+                if deleted.status != PersistedStatus::Completed {
+                    let _ = tokio::fs::remove_file(&deleted.part_path).await;
+                }
+                removed += 1;
+            }
+        }
+    }
+
+    Ok(removed)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -274,19 +308,27 @@ pub fn run() {
             app.manage(manager_state);
 
             let (handoff_tx, mut handoff_rx) = mpsc::channel::<BrowserHandoffEvent>(64);
-            let bridge_server =
+            let (bridge_server, mut extension_conn_rx) =
                 tauri::async_runtime::block_on(BridgeServer::start(bridge_config_path, handoff_tx))
                     .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
             app.manage(bridge_server);
 
-            let handle = app.handle().clone();
+            let handle_for_handoff = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 while let Some(event) = handoff_rx.recv().await {
-                    let _ = handle.emit("browser-handoff", &event);
-                    if let Some(win) = handle.get_webview_window("main") {
+                    let _ = handle_for_handoff.emit("browser-handoff", &event);
+                    if let Some(win) = handle_for_handoff.get_webview_window("main") {
                         let _ = win.unminimize();
                         let _ = win.set_focus();
                     }
+                }
+            });
+
+            let handle_for_status = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                while extension_conn_rx.changed().await.is_ok() {
+                    let connected = *extension_conn_rx.borrow();
+                    let _ = handle_for_status.emit("bridge-extension-status", connected);
                 }
             });
 
@@ -303,7 +345,8 @@ pub fn run() {
             resume_download,
             pause_download,
             cancel_download,
-            delete_download
+            delete_download,
+            clear_finished_downloads
         ])
         .run(tauri::generate_context!());
 

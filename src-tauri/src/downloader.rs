@@ -1,6 +1,9 @@
 use std::ffi::OsStr;
+use std::future::Future;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
@@ -17,13 +20,27 @@ use url::Url;
 
 use crate::db::{now_epoch_ms, DownloadDb, DownloadRecord, PersistedStatus, SegmentRecord};
 use crate::error::DownloadError;
-use crate::protocol::RequestHeaders;
+use crate::protocol::{RefreshedCredentials, RequestHeaders};
 use crate::state::ControlSignal;
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(300);
 const SPEED_EMA_ALPHA: f64 = 0.35;
 const FALLBACK_FILENAME: &str = "download.bin";
+const MAX_CDN_RECOVERY_ATTEMPTS: u32 = 2;
+
+/// Hook invoked by the Rust download engine when a multi-segment download fails with
+/// an expired-token / `403 Forbidden` / `401` / `410` error, requesting fresh browser
+/// cookies, headers, or a signed URL via Native Messaging.
+pub trait CredentialRefresher: Send + Sync {
+    fn refresh_credentials<'a>(
+        &'a self,
+        download_id: &'a str,
+        url: &'a str,
+        tab_url: Option<&'a str>,
+        reason: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<RefreshedCredentials, DownloadError>> + Send + 'a>>;
+}
 
 pub const DEFAULT_SEGMENT_COUNT: u32 = 8;
 pub const MAX_SEGMENT_COUNT: u32 = 16;
@@ -61,6 +78,13 @@ pub enum DownloadEvent {
         segments: Vec<SegmentRecord>,
     },
     #[serde(rename_all = "camelCase")]
+    Recovering {
+        download_id: String,
+        attempt: u32,
+        max_attempts: u32,
+        reason: String,
+    },
+    #[serde(rename_all = "camelCase")]
     Finished {
         download_id: String,
         output_path: String,
@@ -85,6 +109,7 @@ pub struct DownloadRequest {
     pub max_segments: u32,
     pub headers: RequestHeaders,
     pub suggested_filename: Option<String>,
+    pub tab_url: Option<String>,
 }
 
 /// Summary returned when a download finishes successfully.
@@ -133,6 +158,7 @@ pub async fn download_file(
     request: DownloadRequest,
     progress_tx: mpsc::Sender<DownloadEvent>,
     mut control_rx: watch::Receiver<ControlSignal>,
+    refresher: Option<Arc<dyn CredentialRefresher>>,
 ) -> Result<DownloadResult, DownloadError> {
     let parsed_url = validate_url(&request.url)?;
 
@@ -181,6 +207,7 @@ pub async fn download_file(
                     requested_segments,
                     progress_tx,
                     control_rx,
+                    refresher,
                 )
                 .await;
             }
@@ -219,6 +246,7 @@ pub async fn resume_download(
     download_id: String,
     progress_tx: mpsc::Sender<DownloadEvent>,
     mut control_rx: watch::Receiver<ControlSignal>,
+    refresher: Option<Arc<dyn CredentialRefresher>>,
 ) -> Result<DownloadResult, DownloadError> {
     let mut record = db
         .get_download(download_id.clone())
@@ -317,7 +345,16 @@ pub async fn resume_download(
         })
         .await;
 
-    execute_segmented_transfer(client, db, record, total_bytes, progress_tx, control_rx).await
+    execute_segmented_transfer(
+        client,
+        db,
+        record,
+        total_bytes,
+        progress_tx,
+        control_rx,
+        refresher,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -331,6 +368,7 @@ async fn start_segmented_download(
     requested_segments: u32,
     progress_tx: mpsc::Sender<DownloadEvent>,
     control_rx: watch::Receiver<ControlSignal>,
+    refresher: Option<Arc<dyn CredentialRefresher>>,
 ) -> Result<DownloadResult, DownloadError> {
     let raw_filename = meta
         .content_disposition_filename
@@ -384,6 +422,7 @@ async fn start_segmented_download(
         etag: meta.etag,
         last_modified: meta.last_modified,
         headers: request.headers.sanitized(),
+        tab_url: request.tab_url,
         status: PersistedStatus::Downloading,
         error_message: None,
         created_at: now,
@@ -410,114 +449,165 @@ async fn start_segmented_download(
         })
         .await;
 
-    execute_segmented_transfer(client, db, record, total_bytes, progress_tx, control_rx).await
+    execute_segmented_transfer(
+        client,
+        db,
+        record,
+        total_bytes,
+        progress_tx,
+        control_rx,
+        refresher,
+    )
+    .await
+}
+
+fn is_recoverable_cdn_error(err: &DownloadError) -> bool {
+    matches!(
+        err,
+        DownloadError::HttpStatus {
+            status: 401 | 403 | 410
+        }
+    )
+}
+
+fn merge_refreshed_headers(
+    current: &RequestHeaders,
+    refreshed: &RequestHeaders,
+) -> RequestHeaders {
+    let clean = refreshed.sanitized();
+    RequestHeaders {
+        cookie: clean.cookie.or_else(|| current.cookie.clone()),
+        user_agent: clean.user_agent.or_else(|| current.user_agent.clone()),
+        referer: clean.referer.or_else(|| current.referer.clone()),
+    }
 }
 
 async fn execute_segmented_transfer(
     client: &reqwest::Client,
     db: &DownloadDb,
-    record: DownloadRecord,
+    mut record: DownloadRecord,
     total_bytes: u64,
     progress_tx: mpsc::Sender<DownloadEvent>,
     mut control_rx: watch::Receiver<ControlSignal>,
+    refresher: Option<Arc<dyn CredentialRefresher>>,
 ) -> Result<DownloadResult, DownloadError> {
     let started_at = Instant::now();
     let part_path = PathBuf::from(&record.part_path);
     let final_path = PathBuf::from(&record.output_path);
 
     let mut segments = record.segments.clone();
-    let mut bytes_downloaded: u64 = segments.iter().map(|s| s.downloaded_bytes).sum();
-
-    let (worker_tx, mut worker_rx) = mpsc::channel::<WorkerMessage>(256);
-    let (worker_stop_tx, worker_stop_rx) = watch::channel(ControlSignal::Running);
-
-    let mut handles = Vec::new();
-    for seg in &segments {
-        if seg.completed || seg.downloaded_bytes >= seg.total_bytes() {
-            continue;
-        }
-
-        let worker_client = client.clone();
-        let worker_url = record.url.clone();
-        let worker_headers = record.headers.clone();
-        let worker_part_path = part_path.clone();
-        let seg_clone = seg.clone();
-        let tx = worker_tx.clone();
-        let stop_rx = worker_stop_rx.clone();
-
-        handles.push(tokio::spawn(async move {
-            run_segment_worker(
-                worker_client,
-                worker_url,
-                worker_headers,
-                worker_part_path,
-                seg_clone,
-                tx,
-                stop_rx,
-            )
-            .await;
-        }));
-    }
-
-    // Drop coordinator's copy so `worker_rx` closes automatically once all workers finish.
-    drop(worker_tx);
-
-    let mut window_bytes: u64 = 0;
-    let mut last_emit = Instant::now();
-    let mut last_checkpoint = Instant::now();
     let mut smoothed_speed: f64 = 0.0;
-    let mut requested_stop: Option<ControlSignal> = current_stop_signal(&control_rx);
-    let mut first_error: Option<DownloadError> = None;
-
-    if let Some(sig) = requested_stop {
-        let _ = worker_stop_tx.send(sig);
-    }
+    let mut recovery_attempts: u32 = 0;
 
     loop {
-        tokio::select! {
-            biased;
-            Some(sig) = wait_control_stop(&mut control_rx), if requested_stop.is_none() => {
-                requested_stop = Some(sig);
-                let _ = worker_stop_tx.send(sig);
+        let mut bytes_downloaded: u64 = segments.iter().map(|s| s.downloaded_bytes).sum();
+
+        let (worker_tx, mut worker_rx) = mpsc::channel::<WorkerMessage>(256);
+        let (worker_stop_tx, worker_stop_rx) = watch::channel(ControlSignal::Running);
+
+        let mut handles = Vec::new();
+        for seg in &segments {
+            if seg.completed || seg.downloaded_bytes >= seg.total_bytes() {
+                continue;
             }
-            msg = worker_rx.recv() => {
-                match msg {
-                    Some(WorkerMessage::ChunkWritten {
-                        segment_index,
-                        delta_bytes,
-                        downloaded_bytes,
-                    }) => {
-                        if let Some(seg) = segments.iter_mut().find(|s| s.segment_index == segment_index) {
-                            seg.downloaded_bytes = downloaded_bytes;
+
+            let worker_client = client.clone();
+            let worker_url = record.url.clone();
+            let worker_headers = record.headers.clone();
+            let worker_part_path = part_path.clone();
+            let seg_clone = seg.clone();
+            let tx = worker_tx.clone();
+            let stop_rx = worker_stop_rx.clone();
+
+            handles.push(tokio::spawn(async move {
+                run_segment_worker(
+                    worker_client,
+                    worker_url,
+                    worker_headers,
+                    worker_part_path,
+                    seg_clone,
+                    tx,
+                    stop_rx,
+                )
+                .await;
+            }));
+        }
+
+        // Drop coordinator's copy so `worker_rx` closes automatically once all workers finish.
+        drop(worker_tx);
+
+        let mut window_bytes: u64 = 0;
+        let mut last_emit = Instant::now();
+        let mut last_checkpoint = Instant::now();
+        let mut requested_stop: Option<ControlSignal> = current_stop_signal(&control_rx);
+        let mut first_error: Option<DownloadError> = None;
+
+        if let Some(sig) = requested_stop {
+            let _ = worker_stop_tx.send(sig);
+        }
+
+        loop {
+            tokio::select! {
+                biased;
+                Some(sig) = wait_control_stop(&mut control_rx), if requested_stop.is_none() => {
+                    requested_stop = Some(sig);
+                    let _ = worker_stop_tx.send(sig);
+                }
+                msg = worker_rx.recv() => {
+                    match msg {
+                        Some(WorkerMessage::ChunkWritten {
+                            segment_index,
+                            delta_bytes,
+                            downloaded_bytes,
+                        }) => {
+                            if let Some(seg) = segments.iter_mut().find(|s| s.segment_index == segment_index) {
+                                seg.downloaded_bytes = downloaded_bytes;
+                            }
+                            bytes_downloaded = bytes_downloaded.saturating_add(delta_bytes);
+                            window_bytes = window_bytes.saturating_add(delta_bytes);
+
+                            let elapsed = last_emit.elapsed();
+                            if elapsed >= PROGRESS_INTERVAL {
+                                let instant_speed = window_bytes as f64 / elapsed.as_secs_f64();
+                                smoothed_speed = if smoothed_speed == 0.0 {
+                                    instant_speed
+                                } else {
+                                    SPEED_EMA_ALPHA * instant_speed
+                                        + (1.0 - SPEED_EMA_ALPHA) * smoothed_speed
+                                };
+
+                                let _ = progress_tx
+                                    .send(DownloadEvent::Progress {
+                                        download_id: record.id.clone(),
+                                        bytes_downloaded,
+                                        total_bytes: Some(total_bytes),
+                                        speed_bytes_per_sec: smoothed_speed,
+                                        segments: segments.clone(),
+                                    })
+                                    .await;
+
+                                window_bytes = 0;
+                                last_emit = Instant::now();
+                            }
+
+                            if last_checkpoint.elapsed() >= CHECKPOINT_INTERVAL {
+                                let _ = db
+                                    .save_checkpoint(
+                                        record.id.clone(),
+                                        bytes_downloaded,
+                                        segments.clone(),
+                                    )
+                                    .await;
+                                last_checkpoint = Instant::now();
+                            }
                         }
-                        bytes_downloaded = bytes_downloaded.saturating_add(delta_bytes);
-                        window_bytes = window_bytes.saturating_add(delta_bytes);
+                        Some(WorkerMessage::Completed { segment_index }) => {
+                            if let Some(seg) = segments.iter_mut().find(|s| s.segment_index == segment_index) {
+                                seg.completed = true;
+                                seg.downloaded_bytes = seg.total_bytes();
+                            }
+                            bytes_downloaded = segments.iter().map(|s| s.downloaded_bytes).sum();
 
-                        let elapsed = last_emit.elapsed();
-                        if elapsed >= PROGRESS_INTERVAL {
-                            let instant_speed = window_bytes as f64 / elapsed.as_secs_f64();
-                            smoothed_speed = if smoothed_speed == 0.0 {
-                                instant_speed
-                            } else {
-                                SPEED_EMA_ALPHA * instant_speed
-                                    + (1.0 - SPEED_EMA_ALPHA) * smoothed_speed
-                            };
-
-                            let _ = progress_tx
-                                .send(DownloadEvent::Progress {
-                                    download_id: record.id.clone(),
-                                    bytes_downloaded,
-                                    total_bytes: Some(total_bytes),
-                                    speed_bytes_per_sec: smoothed_speed,
-                                    segments: segments.clone(),
-                                })
-                                .await;
-
-                            window_bytes = 0;
-                            last_emit = Instant::now();
-                        }
-
-                        if last_checkpoint.elapsed() >= CHECKPOINT_INTERVAL {
                             let _ = db
                                 .save_checkpoint(
                                     record.id.clone(),
@@ -527,193 +617,301 @@ async fn execute_segmented_transfer(
                                 .await;
                             last_checkpoint = Instant::now();
                         }
-                    }
-                    Some(WorkerMessage::Completed { segment_index }) => {
-                        if let Some(seg) = segments.iter_mut().find(|s| s.segment_index == segment_index) {
-                            seg.completed = true;
-                            seg.downloaded_bytes = seg.total_bytes();
+                        Some(WorkerMessage::Failed { error }) => {
+                            if first_error.is_none() {
+                                first_error = Some(error);
+                                // Pause sibling workers cleanly so their downloaded bytes are flushed & saved.
+                                let _ = worker_stop_tx.send(ControlSignal::Pause);
+                            }
                         }
-                        bytes_downloaded = segments.iter().map(|s| s.downloaded_bytes).sum();
-
-                        let _ = db
-                            .save_checkpoint(
-                                record.id.clone(),
-                                bytes_downloaded,
-                                segments.clone(),
-                            )
-                            .await;
-                        last_checkpoint = Instant::now();
+                        None => break,
                     }
-                    Some(WorkerMessage::Failed { error }) => {
-                        if first_error.is_none() {
-                            first_error = Some(error);
-                            // Pause sibling workers cleanly so their downloaded bytes are flushed & saved.
-                            let _ = worker_stop_tx.send(ControlSignal::Pause);
-                        }
-                    }
-                    None => break,
                 }
             }
         }
-    }
 
-    // Wait for every worker task to exit and drop its OS file handle before renaming/deleting.
-    for handle in handles {
-        let _ = handle.await;
-    }
+        // Wait for every worker task to exit and drop its OS file handle before renaming/deleting/retrying.
+        for handle in handles {
+            let _ = handle.await;
+        }
 
-    // Recompute exact totals from segment states.
-    bytes_downloaded = segments.iter().map(|s| s.downloaded_bytes).sum();
-    let all_completed = segments
-        .iter()
-        .all(|s| s.completed || s.downloaded_bytes >= s.total_bytes());
+        bytes_downloaded = segments.iter().map(|s| s.downloaded_bytes).sum();
+        let all_completed = segments
+            .iter()
+            .all(|s| s.completed || s.downloaded_bytes >= s.total_bytes());
 
-    if matches!(requested_stop, Some(ControlSignal::Cancel)) {
-        let _ = fs::remove_file(&part_path).await;
-        let _ = db
-            .update_status(
+        if matches!(requested_stop, Some(ControlSignal::Cancel)) {
+            let _ = fs::remove_file(&part_path).await;
+            let _ = db
+                .update_status(
+                    record.id.clone(),
+                    PersistedStatus::Cancelled,
+                    Some(bytes_downloaded),
+                    None,
+                    Some(segments),
+                )
+                .await;
+            let _ = progress_tx
+                .send(DownloadEvent::Cancelled {
+                    download_id: record.id,
+                })
+                .await;
+            return Err(DownloadError::Cancelled);
+        }
+
+        if matches!(requested_stop, Some(ControlSignal::Pause)) && !all_completed {
+            db.update_status(
                 record.id.clone(),
-                PersistedStatus::Cancelled,
+                PersistedStatus::Paused,
                 Some(bytes_downloaded),
                 None,
-                Some(segments),
+                Some(segments.clone()),
             )
-            .await;
-        let _ = progress_tx
-            .send(DownloadEvent::Cancelled {
-                download_id: record.id,
-            })
-            .await;
-        return Err(DownloadError::Cancelled);
-    }
+            .await?;
+            let _ = progress_tx
+                .send(DownloadEvent::Paused {
+                    download_id: record.id,
+                    bytes_downloaded,
+                    total_bytes: Some(total_bytes),
+                    segments,
+                })
+                .await;
+            return Err(DownloadError::Paused);
+        }
 
-    if matches!(requested_stop, Some(ControlSignal::Pause)) && !all_completed {
+        if let Some(err) = first_error {
+            // Smart CDN Auto-Recovery hook: on HTTP 403/401/410, ask the browser extension
+            // for fresh cookies/headers/signed URL via Native Messaging and resume seamlessly.
+            if is_recoverable_cdn_error(&err) && recovery_attempts < MAX_CDN_RECOVERY_ATTEMPTS {
+                if let Some(ref hook) = refresher {
+                    recovery_attempts += 1;
+                    let reason = err.to_string();
+
+                    let _ = db
+                        .save_checkpoint(
+                            record.id.clone(),
+                            bytes_downloaded,
+                            segments.clone(),
+                        )
+                        .await;
+
+                    let _ = progress_tx
+                        .send(DownloadEvent::Recovering {
+                            download_id: record.id.clone(),
+                            attempt: recovery_attempts,
+                            max_attempts: MAX_CDN_RECOVERY_ATTEMPTS,
+                            reason: reason.clone(),
+                        })
+                        .await;
+
+                    let select_result = {
+                        let refresh_fut = hook.refresh_credentials(
+                            &record.id,
+                            &record.url,
+                            record.tab_url.as_deref(),
+                            &reason,
+                        );
+                        tokio::pin!(refresh_fut);
+
+                        tokio::select! {
+                            biased;
+                            Some(sig) = wait_control_stop(&mut control_rx) => Err(sig),
+                            res = &mut refresh_fut => Ok(res),
+                        }
+                    };
+
+                    let refresh_outcome = match select_result {
+                        Ok(res) => res,
+                        Err(ControlSignal::Cancel) => {
+                            let _ = fs::remove_file(&part_path).await;
+                            let _ = db
+                                .update_status(
+                                    record.id.clone(),
+                                    PersistedStatus::Cancelled,
+                                    Some(bytes_downloaded),
+                                    None,
+                                    Some(segments),
+                                )
+                                .await;
+                            let _ = progress_tx
+                                .send(DownloadEvent::Cancelled {
+                                    download_id: record.id,
+                                })
+                                .await;
+                            return Err(DownloadError::Cancelled);
+                        }
+                        Err(ControlSignal::Pause | ControlSignal::Running) => {
+                            db.update_status(
+                                record.id.clone(),
+                                PersistedStatus::Paused,
+                                Some(bytes_downloaded),
+                                None,
+                                Some(segments.clone()),
+                            )
+                            .await?;
+                            let _ = progress_tx
+                                .send(DownloadEvent::Paused {
+                                    download_id: record.id,
+                                    bytes_downloaded,
+                                    total_bytes: Some(total_bytes),
+                                    segments,
+                                })
+                                .await;
+                            return Err(DownloadError::Paused);
+                        }
+                    };
+
+                    match refresh_outcome {
+                        Ok(refreshed) => {
+                            if let Some(new_url) = refreshed.url.as_deref() {
+                                if validate_url(new_url).is_ok() {
+                                    record.url = new_url.trim().to_owned();
+                                }
+                            }
+                            record.headers =
+                                merge_refreshed_headers(&record.headers, &refreshed.headers);
+                            let _ = db
+                                .update_credentials(
+                                    record.id.clone(),
+                                    record.url.clone(),
+                                    record.headers.clone(),
+                                )
+                                .await;
+                            // Loop around and resume all remaining incomplete segments seamlessly!
+                            continue;
+                        }
+                        Err(refresh_err) => {
+                            let combined_msg = format!(
+                                "{err} (CDN auto-recovery failed: {refresh_err})"
+                            );
+                            let _ = db
+                                .update_status(
+                                    record.id.clone(),
+                                    PersistedStatus::Failed,
+                                    Some(bytes_downloaded),
+                                    Some(combined_msg.clone()),
+                                    Some(segments),
+                                )
+                                .await;
+                            let _ = progress_tx
+                                .send(DownloadEvent::Failed {
+                                    download_id: record.id,
+                                    message: combined_msg,
+                                })
+                                .await;
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+
+            let _ = db
+                .update_status(
+                    record.id.clone(),
+                    PersistedStatus::Failed,
+                    Some(bytes_downloaded),
+                    Some(err.to_string()),
+                    Some(segments),
+                )
+                .await;
+            let _ = progress_tx
+                .send(DownloadEvent::Failed {
+                    download_id: record.id,
+                    message: err.to_string(),
+                })
+                .await;
+            return Err(err);
+        }
+
+        if !all_completed {
+            let err = DownloadError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "One or more segments ended prematurely before reaching their expected byte range",
+            ));
+            let _ = db
+                .update_status(
+                    record.id.clone(),
+                    PersistedStatus::Failed,
+                    Some(bytes_downloaded),
+                    Some(err.to_string()),
+                    Some(segments),
+                )
+                .await;
+            let _ = progress_tx
+                .send(DownloadEvent::Failed {
+                    download_id: record.id,
+                    message: err.to_string(),
+                })
+                .await;
+            return Err(err);
+        }
+
+        if let Err(io_err) = fs::rename(&part_path, &final_path).await {
+            let err = DownloadError::Io(io_err);
+            let _ = db
+                .update_status(
+                    record.id.clone(),
+                    PersistedStatus::Failed,
+                    Some(bytes_downloaded),
+                    Some(err.to_string()),
+                    Some(segments),
+                )
+                .await;
+            let _ = progress_tx
+                .send(DownloadEvent::Failed {
+                    download_id: record.id,
+                    message: err.to_string(),
+                })
+                .await;
+            return Err(err);
+        }
+
         db.update_status(
             record.id.clone(),
-            PersistedStatus::Paused,
-            Some(bytes_downloaded),
+            PersistedStatus::Completed,
+            Some(total_bytes),
             None,
             Some(segments.clone()),
         )
         .await?;
+
+        let elapsed_ms = started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let total_secs = started_at.elapsed().as_secs_f64().max(f64::EPSILON);
+        let final_speed = if smoothed_speed > 0.0 {
+            smoothed_speed
+        } else {
+            bytes_downloaded as f64 / total_secs
+        };
+
         let _ = progress_tx
-            .send(DownloadEvent::Paused {
-                download_id: record.id,
-                bytes_downloaded,
+            .send(DownloadEvent::Progress {
+                download_id: record.id.clone(),
+                bytes_downloaded: total_bytes,
                 total_bytes: Some(total_bytes),
+                speed_bytes_per_sec: final_speed,
                 segments,
             })
             .await;
-        return Err(DownloadError::Paused);
-    }
 
-    if let Some(err) = first_error {
-        let _ = db
-            .update_status(
-                record.id.clone(),
-                PersistedStatus::Failed,
-                Some(bytes_downloaded),
-                Some(err.to_string()),
-                Some(segments),
-            )
-            .await;
         let _ = progress_tx
-            .send(DownloadEvent::Failed {
-                download_id: record.id,
-                message: err.to_string(),
+            .send(DownloadEvent::Finished {
+                download_id: record.id.clone(),
+                output_path: record.output_path.clone(),
+                bytes_downloaded: total_bytes,
+                elapsed_ms,
             })
             .await;
-        return Err(err);
-    }
 
-    if !all_completed {
-        let err = DownloadError::Io(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "One or more segments ended prematurely before reaching their expected byte range",
-        ));
-        let _ = db
-            .update_status(
-                record.id.clone(),
-                PersistedStatus::Failed,
-                Some(bytes_downloaded),
-                Some(err.to_string()),
-                Some(segments),
-            )
-            .await;
-        let _ = progress_tx
-            .send(DownloadEvent::Failed {
-                download_id: record.id,
-                message: err.to_string(),
-            })
-            .await;
-        return Err(err);
-    }
-
-    if let Err(io_err) = fs::rename(&part_path, &final_path).await {
-        let err = DownloadError::Io(io_err);
-        let _ = db
-            .update_status(
-                record.id.clone(),
-                PersistedStatus::Failed,
-                Some(bytes_downloaded),
-                Some(err.to_string()),
-                Some(segments),
-            )
-            .await;
-        let _ = progress_tx
-            .send(DownloadEvent::Failed {
-                download_id: record.id,
-                message: err.to_string(),
-            })
-            .await;
-        return Err(err);
-    }
-
-    db.update_status(
-        record.id.clone(),
-        PersistedStatus::Completed,
-        Some(total_bytes),
-        None,
-        Some(segments.clone()),
-    )
-    .await?;
-
-    let elapsed_ms = started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
-    let total_secs = started_at.elapsed().as_secs_f64().max(f64::EPSILON);
-    let final_speed = if smoothed_speed > 0.0 {
-        smoothed_speed
-    } else {
-        bytes_downloaded as f64 / total_secs
-    };
-
-    let _ = progress_tx
-        .send(DownloadEvent::Progress {
-            download_id: record.id.clone(),
-            bytes_downloaded: total_bytes,
-            total_bytes: Some(total_bytes),
-            speed_bytes_per_sec: final_speed,
-            segments,
-        })
-        .await;
-
-    let _ = progress_tx
-        .send(DownloadEvent::Finished {
-            download_id: record.id.clone(),
-            output_path: record.output_path.clone(),
+        return Ok(DownloadResult {
+            download_id: record.id,
+            file_name: record.file_name,
+            output_path: record.output_path,
             bytes_downloaded: total_bytes,
             elapsed_ms,
-        })
-        .await;
-
-    Ok(DownloadResult {
-        download_id: record.id,
-        file_name: record.file_name,
-        output_path: record.output_path,
-        bytes_downloaded: total_bytes,
-        elapsed_ms,
-        segment_count: record.segment_count,
-        supports_ranges: true,
-    })
+            segment_count: record.segment_count,
+            supports_ranges: true,
+        });
+    }
 }
 
 async fn run_segment_worker(
@@ -986,6 +1184,7 @@ async fn start_single_stream_download(
         etag: probe.as_ref().and_then(|p| p.etag.clone()),
         last_modified: probe.as_ref().and_then(|p| p.last_modified.clone()),
         headers: request.headers.sanitized(),
+        tab_url: request.tab_url,
         status: PersistedStatus::Downloading,
         error_message: None,
         created_at: now,
@@ -1801,9 +2000,11 @@ mod tests {
                 max_segments: 4,
                 headers: RequestHeaders::default(),
                 suggested_filename: None,
+                tab_url: None,
             },
             tx,
             control_rx,
+            None,
         )
         .await?;
 
@@ -1881,9 +2082,11 @@ mod tests {
                 max_segments: 4,
                 headers: RequestHeaders::default(),
                 suggested_filename: None,
+                tab_url: None,
             },
             tx1,
             control_rx1,
+            None,
         )
         .await;
 
@@ -1916,6 +2119,7 @@ mod tests {
             "resume-1".to_owned(),
             tx2,
             control_rx2,
+            None,
         )
         .await?;
 
@@ -1963,9 +2167,11 @@ mod tests {
                 max_segments: 8,
                 headers: RequestHeaders::default(),
                 suggested_filename: None,
+                tab_url: None,
             },
             tx,
             control_rx,
+            None,
         )
         .await?;
 
@@ -2012,9 +2218,11 @@ mod tests {
                 max_segments: 4,
                 headers: RequestHeaders::default(),
                 suggested_filename: None,
+                tab_url: None,
             },
             tx,
             control_rx,
+            None,
         )
         .await;
 
@@ -2062,9 +2270,11 @@ mod tests {
                 max_segments: 4,
                 headers: RequestHeaders::default(),
                 suggested_filename: None,
+                tab_url: None,
             },
             tx,
             control_rx,
+            None,
         )
         .await;
 
@@ -2170,9 +2380,11 @@ mod tests {
                     referer: Some("https://portal.example/".to_owned()),
                 },
                 suggested_filename: Some("named-by-browser.bin".to_owned()),
+                tab_url: Some("https://portal.example/".to_owned()),
             },
             tx,
             control_rx,
+            None,
         )
         .await?;
 
@@ -2182,6 +2394,195 @@ mod tests {
         assert_eq!(fs::read(&result.output_path).await?, payload);
         // 1 HEAD + 2 Range GETs = 3 authenticated requests
         assert_eq!(auth_ok_count.load(Ordering::SeqCst), 3);
+
+        Ok(())
+    }
+
+    struct MockCredentialRefresher {
+        fresh_url: String,
+        fresh_cookie: String,
+        calls: AtomicUsize,
+    }
+
+    impl CredentialRefresher for MockCredentialRefresher {
+        fn refresh_credentials<'a>(
+            &'a self,
+            _download_id: &'a str,
+            _url: &'a str,
+            _tab_url: Option<&'a str>,
+            _reason: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<RefreshedCredentials, DownloadError>> + Send + 'a>>
+        {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let fresh_url = self.fresh_url.clone();
+            let fresh_cookie = self.fresh_cookie.clone();
+            Box::pin(async move {
+                Ok(RefreshedCredentials {
+                    url: Some(fresh_url),
+                    headers: RequestHeaders {
+                        cookie: Some(fresh_cookie),
+                        user_agent: None,
+                        referer: None,
+                    },
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_recovers_multi_segment_download_on_403_expired_token(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // 384 KiB of unique pattern across 4 segments (96 KiB each).
+        let payload: Vec<u8> = (0..(384 * 1024))
+            .map(|i| ((i * 59 + 23) % 247) as u8)
+            .collect();
+        let data = Arc::new(payload.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+
+        // Simulate a CDN where HEAD succeeds with `token=expired-v1`, the first 2 Range
+        // requests succeed with `token=expired-v1`, and all subsequent `token=expired-v1`
+        // requests fail with `403 Forbidden` until refreshed to `token=fresh-v2` + `?sig=fresh`.
+        let v1_range_grants = Arc::new(AtomicUsize::new(0));
+        let v1_counter = Arc::clone(&v1_range_grants);
+
+        let server_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = Arc::clone(&data);
+                let v1_counter = Arc::clone(&v1_counter);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let method = first_line.split_whitespace().next().unwrap_or("GET");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+                    let has_v1 = req
+                        .lines()
+                        .any(|l| l.to_ascii_lowercase().contains("cookie: token=expired-v1"));
+                    let has_v2 = req
+                        .lines()
+                        .any(|l| l.to_ascii_lowercase().contains("cookie: token=fresh-v2"));
+
+                    if method == "HEAD" {
+                        if has_v1 || has_v2 {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                data.len()
+                            );
+                            let _ = socket.write_all(resp.as_bytes()).await;
+                        } else {
+                            let _ = socket
+                                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        }
+                        let _ = socket.shutdown().await;
+                        return;
+                    }
+
+                    let authorized = if has_v2 && path.contains("sig=fresh") {
+                        true
+                    } else if has_v1 {
+                        // Only allow the first 2 segment requests on the old token; expire the rest!
+                        v1_counter.fetch_add(1, Ordering::SeqCst) < 2
+                    } else {
+                        false
+                    };
+
+                    if !authorized {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        let _ = socket.shutdown().await;
+                        return;
+                    }
+
+                    let range_bounds = req.lines().find_map(|line| {
+                        let rest = strip_prefix_ignore_ascii_case(line.trim(), "range:")?;
+                        let spec = strip_prefix_ignore_ascii_case(rest.trim(), "bytes=")?;
+                        let (s, e) = spec.split_once('-')?;
+                        Some((s.trim().parse::<usize>().ok()?, e.trim().parse::<usize>().ok()?))
+                    });
+
+                    if let Some((start, end)) = range_bounds {
+                        let end = end.min(data.len() - 1);
+                        let slice = &data[start..=end];
+                        let head = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nConnection: close\r\n\r\n",
+                            slice.len(),
+                            data.len()
+                        );
+                        let _ = socket.write_all(head.as_bytes()).await;
+                        let _ = socket.write_all(slice).await;
+                    }
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let temp_dir = tempfile::tempdir()?;
+        let db = DownloadDb::open_in_memory()?;
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let (tx, mut rx) = mpsc::channel(64);
+        let (_control_tx, control_rx) = watch::channel(ControlSignal::Running);
+
+        let refresher = Arc::new(MockCredentialRefresher {
+            fresh_url: format!("http://{addr}/cdn/file.bin?sig=fresh"),
+            fresh_cookie: "token=fresh-v2".to_owned(),
+            calls: AtomicUsize::new(0),
+        });
+
+        let result = download_file(
+            &client,
+            &db,
+            DownloadRequest {
+                download_id: "recover-403".to_owned(),
+                url: format!("http://{addr}/cdn/file.bin?sig=expired"),
+                output_dir: temp_dir.path().to_path_buf(),
+                max_segments: 4,
+                headers: RequestHeaders {
+                    cookie: Some("token=expired-v1".to_owned()),
+                    user_agent: Some("SpliceTest/1.0".to_owned()),
+                    referer: Some("https://portal.example/".to_owned()),
+                },
+                suggested_filename: Some("recovered.bin".to_owned()),
+                tab_url: Some("https://portal.example/download".to_owned()),
+            },
+            tx,
+            control_rx,
+            Some(refresher.clone()),
+        )
+        .await?;
+
+        server_handle.abort();
+
+        assert_eq!(refresher.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(result.bytes_downloaded, payload.len() as u64);
+        assert_eq!(fs::read(&result.output_path).await?, payload);
+
+        let mut saw_recovering = false;
+        while let Some(ev) = rx.recv().await {
+            if matches!(ev, DownloadEvent::Recovering { attempt: 1, .. }) {
+                saw_recovering = true;
+            }
+        }
+        assert!(saw_recovering, "expected DownloadEvent::Recovering to be emitted");
+
+        let persisted = db
+            .get_download("recover-403".to_owned())
+            .await?
+            .ok_or("persisted record missing")?;
+        assert_eq!(persisted.status, PersistedStatus::Completed);
+        assert_eq!(persisted.url, format!("http://{addr}/cdn/file.bin?sig=fresh"));
+        assert_eq!(persisted.headers.cookie.as_deref(), Some("token=fresh-v2"));
+        assert_eq!(persisted.headers.user_agent.as_deref(), Some("SpliceTest/1.0"));
 
         Ok(())
     }

@@ -15,18 +15,39 @@ export interface BrowserHandoff {
 
 export type NativeRequest =
   | { type: "ping" }
-  | ({ type: "handoffDownload" } & BrowserHandoff);
+  | { type: "subscribe" }
+  | ({ type: "handoffDownload" } & BrowserHandoff)
+  | {
+      type: "credentialRefreshResponse";
+      requestId: string;
+      url?: string;
+      headers: RequestHeaders;
+      error?: string;
+    };
 
 export type NativeResponse =
   | {
       type: "pong";
       desktopConnected: boolean;
+      extensionSubscribed?: boolean;
+      version: string;
+    }
+  | {
+      type: "subscribed";
       version: string;
     }
   | {
       type: "accepted";
       handoffId: string;
       isMediaStream: boolean;
+    }
+  | {
+      type: "refreshCredentials";
+      requestId: string;
+      downloadId: string;
+      url: string;
+      tabUrl?: string;
+      reason: string;
     }
   | {
       type: "error";
@@ -60,6 +81,7 @@ export type PopupRequest =
 export interface PopupStateResponse {
   interceptEnabled: boolean;
   desktopConnected: boolean;
+  recoveryActive: boolean;
   desktopVersion?: string;
   nativeError?: string;
   activeTabId: number | null;

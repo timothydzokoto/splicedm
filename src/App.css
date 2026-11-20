@@ -57,6 +57,15 @@ body {
   color: #3fb950;
 }
 
+.pill-bridge-idle {
+  padding: 0.25rem 0.7rem;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  background: rgba(56, 139, 253, 0.14);
+  color: #58a6ff;
+}
+
 .pill-auth {
   display: inline-flex;
   align-items: center;
@@ -104,6 +113,11 @@ body {
 .badge-paused {
   background: rgba(210, 153, 34, 0.16);
   color: #d29922;
+}
+
+.badge-recovering {
+  background: rgba(219, 109, 40, 0.2);
+  color: #ffa657;
 }
 
 .badge-completed {
@@ -279,6 +293,26 @@ button:disabled {
   display: flex;
   flex-direction: column;
   gap: 0.9rem;
+}
+
+.list-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 0.2rem;
+}
+
+.toolbar-label {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: #8b949e;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.btn-sm {
+  padding: 0.3rem 0.7rem;
+  font-size: 0.78rem;
 }
 
 .empty-state {

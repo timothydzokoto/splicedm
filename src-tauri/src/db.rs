@@ -76,6 +76,8 @@ pub struct DownloadRecord {
     pub last_modified: Option<String>,
     #[serde(default)]
     pub headers: RequestHeaders,
+    #[serde(default)]
+    pub tab_url: Option<String>,
     pub status: PersistedStatus,
     pub error_message: Option<String>,
     pub created_at: i64,
@@ -117,6 +119,7 @@ impl DownloadDb {
                 etag TEXT,
                 last_modified TEXT,
                 headers_json TEXT,
+                tab_url TEXT,
                 status TEXT NOT NULL,
                 error_message TEXT,
                 created_at INTEGER NOT NULL,
@@ -163,6 +166,7 @@ impl DownloadDb {
                 etag TEXT,
                 last_modified TEXT,
                 headers_json TEXT,
+                tab_url TEXT,
                 status TEXT NOT NULL,
                 error_message TEXT,
                 created_at INTEGER NOT NULL,
@@ -209,15 +213,16 @@ impl DownloadDb {
             .map_err(|_| DownloadError::Database("SQLite connection mutex poisoned".to_owned()))?;
 
         let mut stmt = conn.prepare("PRAGMA table_info(downloads)")?;
-        let has_headers_col = stmt
+        let columns: Vec<String> = stmt
             .query_map([], |row| row.get::<_, String>(1))?
-            .collect::<Result<Vec<_>, _>>()?
-            .iter()
-            .any(|col| col == "headers_json");
+            .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
 
-        if !has_headers_col {
+        if !columns.iter().any(|col| col == "headers_json") {
             conn.execute("ALTER TABLE downloads ADD COLUMN headers_json TEXT", [])?;
+        }
+        if !columns.iter().any(|col| col == "tab_url") {
+            conn.execute("ALTER TABLE downloads ADD COLUMN tab_url TEXT", [])?;
         }
         Ok(())
     }
@@ -275,9 +280,9 @@ impl DownloadDb {
             tx.execute(
                 "INSERT INTO downloads (
                     id, url, file_name, output_path, part_path, total_bytes, bytes_downloaded,
-                    supports_ranges, segment_count, etag, last_modified, headers_json, status,
-                    error_message, created_at, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                    supports_ranges, segment_count, etag, last_modified, headers_json, tab_url,
+                    status, error_message, created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 params![
                     record.id,
                     record.url,
@@ -291,6 +296,7 @@ impl DownloadDb {
                     record.etag,
                     record.last_modified,
                     headers_json,
+                    record.tab_url,
                     record.status.as_str(),
                     record.error_message,
                     record.created_at,
@@ -352,6 +358,32 @@ impl DownloadDb {
             }
 
             tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Updates a download's URL and HTTP headers after CDN token/cookie auto-recovery.
+    pub async fn update_credentials(
+        &self,
+        download_id: String,
+        new_url: String,
+        headers: RequestHeaders,
+    ) -> Result<(), DownloadError> {
+        self.run_blocking(move |conn| {
+            let now = now_epoch_ms();
+            let headers_json = if headers.is_empty() {
+                None
+            } else {
+                Some(
+                    serde_json::to_string(&headers)
+                        .map_err(|err| DownloadError::Database(err.to_string()))?,
+                )
+            };
+            conn.execute(
+                "UPDATE downloads SET url = ?1, headers_json = ?2, updated_at = ?3 WHERE id = ?4",
+                params![new_url, headers_json, now, download_id],
+            )?;
             Ok(())
         })
         .await
@@ -456,8 +488,8 @@ fn get_download_sync(conn: &Connection, download_id: &str) -> Result<Option<Down
     let row_opt = conn
         .query_row(
             "SELECT id, url, file_name, output_path, part_path, total_bytes, bytes_downloaded,
-                    supports_ranges, segment_count, etag, last_modified, headers_json, status,
-                    error_message, created_at, updated_at
+                    supports_ranges, segment_count, etag, last_modified, headers_json, tab_url,
+                    status, error_message, created_at, updated_at
              FROM downloads
              WHERE id = ?1",
             params![download_id],
@@ -475,10 +507,11 @@ fn get_download_sync(conn: &Connection, download_id: &str) -> Result<Option<Down
                     row.get::<_, Option<String>>(9)?,
                     row.get::<_, Option<String>>(10)?,
                     row.get::<_, Option<String>>(11)?,
-                    row.get::<_, String>(12)?,
-                    row.get::<_, Option<String>>(13)?,
-                    row.get::<_, i64>(14)?,
+                    row.get::<_, Option<String>>(12)?,
+                    row.get::<_, String>(13)?,
+                    row.get::<_, Option<String>>(14)?,
                     row.get::<_, i64>(15)?,
+                    row.get::<_, i64>(16)?,
                 ))
             },
         )
@@ -497,6 +530,7 @@ fn get_download_sync(conn: &Connection, download_id: &str) -> Result<Option<Down
         etag,
         last_modified,
         headers_json,
+        tab_url,
         status_str,
         error_message,
         created_at,
@@ -555,6 +589,7 @@ fn get_download_sync(conn: &Connection, download_id: &str) -> Result<Option<Down
         etag,
         last_modified,
         headers,
+        tab_url,
         status: PersistedStatus::from_db(&status_str),
         error_message,
         created_at,
@@ -602,6 +637,7 @@ mod tests {
             etag: Some("\"abc\"".to_owned()),
             last_modified: None,
             headers: RequestHeaders::default(),
+            tab_url: None,
             status: PersistedStatus::Downloading,
             error_message: None,
             created_at: now,
@@ -695,6 +731,7 @@ mod tests {
                 etag: None,
                 last_modified: None,
                 headers: RequestHeaders::default(),
+                tab_url: None,
                 status: PersistedStatus::Downloading,
                 error_message: None,
                 created_at: now,

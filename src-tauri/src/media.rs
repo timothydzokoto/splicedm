@@ -215,7 +215,38 @@ pub async fn inspect_media_formats(
     }
 
     let stream_kind = detect_stream_url(trimmed).unwrap_or(StreamKind::VideoSite);
+    let clean_headers = headers.sanitized();
 
+    // For YouTube, passing raw browser User-Agent/cookies disables yt-dlp's default
+    // client fallback chain and can trigger PO-token / format-unavailable errors on
+    // public videos. Try yt-dlp's native defaults first, and retry with a Netscape
+    // cookies file only if YouTube requires sign-in/age-verification.
+    if stream_kind == StreamKind::YouTube {
+        match run_ytdlp_inspect(app, trimmed, &parsed, None).await {
+            Ok(stdout) => return parse_ytdlp_info_json(&stdout, trimmed, stream_kind),
+            Err(first_err) => {
+                if clean_headers.cookie.is_some() {
+                    if let Ok(stdout) =
+                        run_ytdlp_inspect(app, trimmed, &parsed, Some(&clean_headers)).await
+                    {
+                        return parse_ytdlp_info_json(&stdout, trimmed, stream_kind);
+                    }
+                }
+                return Err(first_err);
+            }
+        }
+    }
+
+    let stdout = run_ytdlp_inspect(app, trimmed, &parsed, Some(&clean_headers)).await?;
+    parse_ytdlp_info_json(&stdout, trimmed, stream_kind)
+}
+
+async fn run_ytdlp_inspect(
+    app: &AppHandle,
+    trimmed: &str,
+    parsed: &Url,
+    headers: Option<&RequestHeaders>,
+) -> Result<String, DownloadError> {
     let sidecar = app
         .shell()
         .sidecar("yt-dlp")
@@ -230,7 +261,12 @@ pub async fn inspect_media_formats(
         "--no-warnings".to_owned(),
         "--skip-download".to_owned(),
     ];
-    append_ytdlp_header_args(&mut args, headers);
+
+    let _cookie_guard = if let Some(h) = headers {
+        append_ytdlp_header_args(&mut args, parsed, h)?
+    } else {
+        None
+    };
     args.push(trimmed.to_owned());
 
     let output = sidecar
@@ -255,8 +291,7 @@ pub async fn inspect_media_formats(
         });
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_ytdlp_info_json(&stdout, trimmed, stream_kind)
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// Downloads a streaming URL using the bundled `yt-dlp` sidecar and merges separate
@@ -564,7 +599,18 @@ async fn run_ytdlp_download(
         "-o".to_owned(),
         output_str,
     ];
-    append_ytdlp_header_args(&mut args, headers);
+
+    let parsed_url = Url::parse(url).ok();
+    let is_youtube = detect_stream_url(url) == Some(StreamKind::YouTube);
+    let _cookie_guard = if !is_youtube {
+        if let Some(ref parsed) = parsed_url {
+            append_ytdlp_header_args(&mut args, parsed, headers)?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     args.push(url.to_owned());
 
     let (mut rx, child) = sidecar
@@ -806,7 +852,63 @@ async fn find_staged_file(temp_dir: &Path, prefix: &str) -> Result<PathBuf, Down
     })
 }
 
-fn append_ytdlp_header_args(args: &mut Vec<String>, headers: &RequestHeaders) {
+struct TempCookieFile {
+    path: PathBuf,
+}
+
+impl Drop for TempCookieFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn format_netscape_cookies_file(url: &Url, cookie_header: &str) -> Option<String> {
+    let host = url.host_str()?.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let domain = if host.starts_with('.') {
+        host.to_owned()
+    } else {
+        format!(".{host}")
+    };
+    let secure = if url.scheme().eq_ignore_ascii_case("https") {
+        "TRUE"
+    } else {
+        "FALSE"
+    };
+
+    let mut out = String::from("# Netscape HTTP Cookie File\n");
+    let mut count = 0usize;
+
+    for pair in cookie_header.split(';') {
+        let trimmed = pair.trim();
+        let Some((name, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty() {
+            continue;
+        }
+        out.push_str(&format!(
+            "{domain}\tTRUE\t/\t{secure}\t0\t{name}\t{value}\n"
+        ));
+        count += 1;
+    }
+
+    if count == 0 {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn append_ytdlp_header_args(
+    args: &mut Vec<String>,
+    url: &Url,
+    headers: &RequestHeaders,
+) -> Result<Option<TempCookieFile>, DownloadError> {
     let clean = headers.sanitized();
     if let Some(ua) = clean.user_agent {
         args.push("--user-agent".to_owned());
@@ -816,10 +918,19 @@ fn append_ytdlp_header_args(args: &mut Vec<String>, headers: &RequestHeaders) {
         args.push("--referer".to_owned());
         args.push(referer);
     }
+
     if let Some(cookie) = clean.cookie {
-        args.push("--add-header".to_owned());
-        args.push(format!("Cookie: {cookie}"));
+        if let Some(netscape) = format_netscape_cookies_file(url, &cookie) {
+            let file_name = format!("splicedm-cookies-{}.txt", uuid::Uuid::new_v4().simple());
+            let path = std::env::temp_dir().join(file_name);
+            std::fs::write(&path, netscape)?;
+            args.push("--cookies".to_owned());
+            args.push(path.to_string_lossy().into_owned());
+            return Ok(Some(TempCookieFile { path }));
+        }
     }
+
+    Ok(None)
 }
 
 fn file_ext_lower(path: &Path) -> String {
@@ -1173,5 +1284,16 @@ mod tests {
         assert_eq!(choose_merge_container("webm", "webm"), "mkv");
         assert_eq!(choose_merge_container("mp4", "webm"), "mkv");
         assert_eq!(choose_merge_container("webm", "m4a"), "mkv");
+    }
+
+    #[test]
+    fn formats_netscape_cookie_jar_from_header() -> Result<(), Box<dyn std::error::Error>> {
+        let url = Url::parse("https://cdn.example.com/live/master.m3u8")?;
+        let jar = format_netscape_cookies_file(&url, "sid=abc123; token=xyz=456")
+            .ok_or("expected cookie jar")?;
+        assert!(jar.starts_with("# Netscape HTTP Cookie File\n"));
+        assert!(jar.contains(".cdn.example.com\tTRUE\t/\tTRUE\t0\tsid\tabc123\n"));
+        assert!(jar.contains(".cdn.example.com\tTRUE\t/\tTRUE\t0\ttoken\txyz=456\n"));
+        Ok(())
     }
 }

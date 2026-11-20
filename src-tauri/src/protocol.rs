@@ -72,24 +72,50 @@ pub struct BrowserHandoff {
     pub is_media_stream: bool,
 }
 
+/// Fresh credentials returned by the browser extension during CDN auto-recovery.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RefreshedCredentials {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub headers: RequestHeaders,
+}
+
 /// Messages sent from the browser extension (via Native Messaging) into `splicedm-host`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum NativeRequest {
     Ping,
+    Subscribe,
     HandoffDownload {
         #[serde(flatten)]
         handoff: BrowserHandoff,
     },
+    CredentialRefreshResponse {
+        #[serde(rename = "requestId")]
+        request_id: String,
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        headers: RequestHeaders,
+        #[serde(default)]
+        error: Option<String>,
+    },
 }
 
-/// Responses sent from `splicedm-host` back to the browser extension.
+/// Responses and desktop-initiated push requests sent from `splicedm-host` to the browser extension.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum NativeResponse {
     Pong {
         #[serde(rename = "desktopConnected")]
         desktop_connected: bool,
+        #[serde(default, rename = "extensionSubscribed")]
+        extension_subscribed: bool,
+        version: String,
+    },
+    Subscribed {
         version: String,
     },
     Accepted {
@@ -97,6 +123,16 @@ pub enum NativeResponse {
         handoff_id: String,
         #[serde(rename = "isMediaStream")]
         is_media_stream: bool,
+    },
+    RefreshCredentials {
+        #[serde(rename = "requestId")]
+        request_id: String,
+        #[serde(rename = "downloadId")]
+        download_id: String,
+        url: String,
+        #[serde(default, rename = "tabUrl")]
+        tab_url: Option<String>,
+        reason: String,
     },
     Error {
         code: String,
@@ -268,5 +304,39 @@ mod tests {
         assert_eq!(clean.cookie.as_deref(), Some("a=1X-Injected: evil"));
         assert_eq!(clean.user_agent.as_deref(), Some("SpliceTest"));
         assert_eq!(clean.referer, None);
+    }
+
+    #[test]
+    fn roundtrips_credential_refresh_messages() -> Result<(), Box<dyn std::error::Error>> {
+        let push = NativeResponse::RefreshCredentials {
+            request_id: "req-42".to_owned(),
+            download_id: "dl-99".to_owned(),
+            url: "https://cdn.example.com/file.bin?token=old".to_owned(),
+            tab_url: Some("https://portal.example.com/downloads".to_owned()),
+            reason: "HTTP 403 Forbidden".to_owned(),
+        };
+        let mut buf = Vec::new();
+        write_native_message(&mut buf, &push)?;
+        let mut cursor = Cursor::new(buf);
+        let decoded: Option<NativeResponse> = read_native_message(&mut cursor)?;
+        assert_eq!(decoded, Some(push));
+
+        let reply = NativeRequest::CredentialRefreshResponse {
+            request_id: "req-42".to_owned(),
+            url: Some("https://cdn.example.com/file.bin?token=fresh".to_owned()),
+            headers: RequestHeaders {
+                cookie: Some("sid=fresh999".to_owned()),
+                user_agent: Some("Chrome/130".to_owned()),
+                referer: Some("https://portal.example.com/downloads".to_owned()),
+            },
+            error: None,
+        };
+        let mut buf2 = Vec::new();
+        write_native_message(&mut buf2, &reply)?;
+        let mut cursor2 = Cursor::new(buf2);
+        let decoded2: Option<NativeRequest> = read_native_message(&mut cursor2)?;
+        assert_eq!(decoded2, Some(reply));
+
+        Ok(())
     }
 }

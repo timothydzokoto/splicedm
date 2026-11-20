@@ -13,6 +13,7 @@
     "cookies",
     "tabs",
     "storage",
+    "alarms",
     "nativeMessaging"
   ],
   "host_permissions": [

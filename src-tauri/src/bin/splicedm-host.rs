@@ -1,75 +1,71 @@
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 
 use splicedm_lib::protocol::{
     default_bridge_config_path, load_bridge_config, read_native_message, write_native_message,
-    BridgeEnvelope, NativeRequest, NativeResponse,
+    BridgeConfig, BridgeEnvelope, NativeRequest, NativeResponse,
 };
 
 const BRIDGE_IO_TIMEOUT: Duration = Duration::from_secs(3);
 
-fn forward_to_desktop(request: NativeRequest) -> NativeResponse {
+fn connect_bridge() -> Result<(TcpStream, BridgeConfig), NativeResponse> {
     let Some(config_path) = default_bridge_config_path() else {
-        return NativeResponse::Error {
+        return Err(NativeResponse::Error {
             code: "CONFIG_PATH_ERROR".to_owned(),
             message: "Could not locate SpliceDM app data directory".to_owned(),
-        };
+        });
     };
 
-    let config = match load_bridge_config(&config_path) {
-        Ok(cfg) => cfg,
-        Err(_) => {
-            return match request {
-                NativeRequest::Ping => NativeResponse::Pong {
-                    desktop_connected: false,
-                    version: env!("CARGO_PKG_VERSION").to_owned(),
-                },
-                NativeRequest::HandoffDownload { .. } => NativeResponse::Error {
-                    code: "APP_NOT_RUNNING".to_owned(),
-                    message: "SpliceDM desktop app is not running. Launch SpliceDM to capture downloads."
-                        .to_owned(),
-                },
-            };
-        }
-    };
+    let config = load_bridge_config(&config_path).map_err(|_| NativeResponse::Error {
+        code: "APP_NOT_RUNNING".to_owned(),
+        message: "SpliceDM desktop app is not running. Launch SpliceDM to capture downloads."
+            .to_owned(),
+    })?;
 
     let addr: SocketAddr = ([127, 0, 0, 1], config.port).into();
-    let stream = match TcpStream::connect_timeout(&addr, BRIDGE_IO_TIMEOUT) {
-        Ok(s) => s,
-        Err(_) => {
+    let stream = TcpStream::connect_timeout(&addr, BRIDGE_IO_TIMEOUT).map_err(|_| {
+        NativeResponse::Error {
+            code: "APP_NOT_RUNNING".to_owned(),
+            message: "SpliceDM desktop bridge is unreachable. Launch or restart SpliceDM."
+                .to_owned(),
+        }
+    })?;
+
+    Ok((stream, config))
+}
+
+fn write_envelope(writer: &mut TcpStream, token: &str, request: NativeRequest) -> io::Result<()> {
+    let envelope = BridgeEnvelope {
+        token: token.to_owned(),
+        request,
+    };
+    let mut payload = serde_json::to_string(&envelope)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    payload.push('\n');
+    writer.write_all(payload.as_bytes())?;
+    writer.flush()
+}
+
+fn forward_oneshot(request: NativeRequest) -> NativeResponse {
+    let (stream, config) = match connect_bridge() {
+        Ok(pair) => pair,
+        Err(err_resp) => {
             return match request {
                 NativeRequest::Ping => NativeResponse::Pong {
                     desktop_connected: false,
+                    extension_subscribed: false,
                     version: env!("CARGO_PKG_VERSION").to_owned(),
                 },
-                NativeRequest::HandoffDownload { .. } => NativeResponse::Error {
-                    code: "APP_NOT_RUNNING".to_owned(),
-                    message: "SpliceDM desktop bridge is unreachable. Launch or restart SpliceDM."
-                        .to_owned(),
-                },
+                _ => err_resp,
             };
         }
     };
 
     let _ = stream.set_read_timeout(Some(BRIDGE_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(BRIDGE_IO_TIMEOUT));
-
-    let envelope = BridgeEnvelope {
-        token: config.token,
-        request,
-    };
-
-    let mut payload = match serde_json::to_string(&envelope) {
-        Ok(s) => s,
-        Err(err) => {
-            return NativeResponse::Error {
-                code: "SERIALIZE_ERROR".to_owned(),
-                message: err.to_string(),
-            };
-        }
-    };
-    payload.push('\n');
 
     let mut writer = match stream.try_clone() {
         Ok(s) => s,
@@ -81,7 +77,7 @@ fn forward_to_desktop(request: NativeRequest) -> NativeResponse {
         }
     };
 
-    if let Err(err) = writer.write_all(payload.as_bytes()).and_then(|()| writer.flush()) {
+    if let Err(err) = write_envelope(&mut writer, &config.token, request) {
         return NativeResponse::Error {
             code: "BRIDGE_WRITE_ERROR".to_owned(),
             message: err.to_string(),
@@ -108,22 +104,122 @@ fn forward_to_desktop(request: NativeRequest) -> NativeResponse {
     }
 }
 
+/// Runs a persistent bidirectional Native Messaging session after `NativeRequest::Subscribe`
+/// so SpliceDM desktop can push `RefreshCredentials` requests to the browser extension.
+fn run_subscribed_session(
+    input: &mut impl io::Read,
+    stdout: Arc<Mutex<io::Stdout>>,
+) -> Result<(), ()> {
+    let (stream, config) = match connect_bridge() {
+        Ok(pair) => pair,
+        Err(err_resp) => {
+            if let Ok(mut out) = stdout.lock() {
+                let _ = write_native_message(&mut *out, &err_resp);
+            }
+            return Err(());
+        }
+    };
+
+    // Disable timeouts for the persistent full-duplex bridge stream.
+    let _ = stream.set_read_timeout(None);
+    let _ = stream.set_write_timeout(None);
+
+    let mut writer = match stream.try_clone() {
+        Ok(s) => s,
+        Err(err) => {
+            if let Ok(mut out) = stdout.lock() {
+                let _ = write_native_message(
+                    &mut *out,
+                    &NativeResponse::Error {
+                        code: "BRIDGE_IO_ERROR".to_owned(),
+                        message: err.to_string(),
+                    },
+                );
+            }
+            return Err(());
+        }
+    };
+
+    if let Err(err) = write_envelope(&mut writer, &config.token, NativeRequest::Subscribe) {
+        if let Ok(mut out) = stdout.lock() {
+            let _ = write_native_message(
+                &mut *out,
+                &NativeResponse::Error {
+                    code: "BRIDGE_WRITE_ERROR".to_owned(),
+                    message: err.to_string(),
+                },
+            );
+        }
+        return Err(());
+    }
+
+    // Background thread: forward desktop bridge JSON lines -> Chrome stdout frames.
+    let stdout_reader_thread = Arc::clone(&stdout);
+    let tcp_to_stdout = thread::spawn(move || {
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(resp) = serde_json::from_str::<NativeResponse>(trimmed) {
+                        if let Ok(mut out) = stdout_reader_thread.lock() {
+                            if write_native_message(&mut *out, &resp).is_err() {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    // Main thread: forward Chrome stdin frames -> authenticated desktop bridge JSON lines.
+    loop {
+        match read_native_message::<_, NativeRequest>(input) {
+            Ok(Some(req)) => {
+                if write_envelope(&mut writer, &config.token, req).is_err() {
+                    break;
+                }
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+
+    let _ = writer.shutdown(std::net::Shutdown::Both);
+    let _ = tcp_to_stdout.join();
+    Ok(())
+}
+
 fn main() {
     let stdin = io::stdin();
-    let stdout = io::stdout();
     let mut input = stdin.lock();
-    let mut output = stdout.lock();
+    let stdout = Arc::new(Mutex::new(io::stdout()));
 
     loop {
         match read_native_message::<_, NativeRequest>(&mut input) {
+            Ok(Some(NativeRequest::Subscribe)) => {
+                let _ = run_subscribed_session(&mut input, Arc::clone(&stdout));
+                break;
+            }
             Ok(Some(request)) => {
-                let response = forward_to_desktop(request);
-                if write_native_message(&mut output, &response).is_err() {
+                let response = forward_oneshot(request);
+                let write_ok = stdout
+                    .lock()
+                    .map(|mut out| write_native_message(&mut *out, &response).is_ok())
+                    .unwrap_or(false);
+                if !write_ok {
                     break;
                 }
             }
             Ok(None) => {
-                // Browser closed Native Messaging port cleanly.
                 break;
             }
             Err(err) => {
@@ -131,7 +227,9 @@ fn main() {
                     code: "PROTOCOL_ERROR".to_owned(),
                     message: err.to_string(),
                 };
-                let _ = write_native_message(&mut output, &resp);
+                if let Ok(mut out) = stdout.lock() {
+                    let _ = write_native_message(&mut *out, &resp);
+                }
                 break;
             }
         }

@@ -93,7 +93,9 @@ async function refresh(): Promise<void> {
   interceptToggle.checked = state.interceptEnabled;
 
   if (state.desktopConnected) {
-    statusBadge.textContent = `Connected${state.desktopVersion ? ` v${state.desktopVersion}` : ""}`;
+    statusBadge.textContent = state.recoveryActive
+      ? "Connected · Recovery"
+      : `Connected${state.desktopVersion ? ` v${state.desktopVersion}` : ""}`;
     statusBadge.className = "badge badge-online";
     nativeErrorEl.classList.add("hidden");
   } else {

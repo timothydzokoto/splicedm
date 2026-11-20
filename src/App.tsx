@@ -207,6 +207,15 @@ export default function App() {
               errorMessage: null,
             }));
             break;
+          case "recovering":
+            upsertDownload(downloadId, (prev) => ({
+              ...(prev as DownloadItemState),
+              speedBps: 0,
+              stageLabel: `Refreshing CDN token (${message.data.attempt}/${message.data.maxAttempts})`,
+              status: "recovering",
+              errorMessage: null,
+            }));
+            break;
           case "finished":
             upsertDownload(downloadId, (prev) => ({
               ...(prev ?? {
@@ -370,6 +379,7 @@ export default function App() {
         downloadId?: string;
         headers?: RequestHeaders | null;
         suggestedFilename?: string | null;
+        tabUrl?: string | null;
       },
     ) => {
       setFormError(null);
@@ -402,6 +412,7 @@ export default function App() {
           segments: segmentCountRef.current,
           headers: options?.headers ?? null,
           suggestedFilename: options?.suggestedFilename ?? null,
+          tabUrl: options?.tabUrl ?? null,
           onEvent,
         });
         upsertDownload(downloadId, (prev) => ({
@@ -492,7 +503,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const unlistenPromise = listen<BrowserHandoffEvent>("browser-handoff", (event) => {
+    const unlistenHandoff = listen<BrowserHandoffEvent>("browser-handoff", (event) => {
       const handoff = event.payload;
       if (handoff.isMediaStream) {
         setUrl(handoff.url);
@@ -502,12 +513,20 @@ export default function App() {
           downloadId: handoff.handoffId,
           headers: handoff.headers,
           suggestedFilename: handoff.filename,
+          tabUrl: handoff.tabUrl,
         });
       }
     });
 
+    const unlistenStatus = listen<boolean>("bridge-extension-status", (event) => {
+      setBridgeStatus((prev) =>
+        prev ? { ...prev, extensionConnected: event.payload } : prev,
+      );
+    });
+
     return () => {
-      void unlistenPromise.then((unlisten) => unlisten());
+      void unlistenHandoff.then((unlisten) => unlisten());
+      void unlistenStatus.then((unlisten) => unlisten());
     };
   }, [handleInspectMedia, triggerHttpDownload]);
 
@@ -704,22 +723,41 @@ export default function App() {
     }
   }
 
+  async function handleClearFinished() {
+    try {
+      await invoke<number>("clear_finished_downloads");
+      setDownloads((prev) =>
+        prev.filter((d) => d.status !== "completed" && d.status !== "cancelled"),
+      );
+    } catch (err) {
+      setFormError(extractErrorMessage(err));
+    }
+  }
+
+  const finishedCount = downloads.filter(
+    (d) => d.status === "completed" || d.status === "cancelled",
+  ).length;
+
   return (
     <main className="container">
       <header className="header">
         <div>
           <h1>SpliceDM</h1>
           <p className="subtitle">
-            Milestone 4 — Multi-Segment HTTP + Sidecars + Browser Native Messaging
+            Cross-Platform Multi-Segment Download Manager · Sidecars · Smart CDN Recovery
           </p>
         </div>
         <div className="header-pills">
           {bridgeStatus?.running && (
             <span
-              className="pill-bridge"
+              className={
+                bridgeStatus.extensionConnected ? "pill-bridge" : "pill-bridge-idle"
+              }
               title={`Native Messaging bridge listening on 127.0.0.1:${bridgeStatus.port}`}
             >
-              Browser Bridge Ready
+              {bridgeStatus.extensionConnected
+                ? "Chrome Recovery Live"
+                : "Browser Bridge Ready"}
             </span>
           )}
           <span className="pill-count">{downloads.length} items</span>
@@ -862,6 +900,18 @@ export default function App() {
       )}
 
       <section className="downloads-list" aria-live="polite">
+        {finishedCount > 0 && (
+          <div className="list-toolbar">
+            <span className="toolbar-label">Downloads</span>
+            <button
+              type="button"
+              className="btn-ghost btn-sm"
+              onClick={handleClearFinished}
+            >
+              Clear Finished ({finishedCount})
+            </button>
+          </div>
+        )}
         {downloads.length === 0 ? (
           <div className="card empty-state">
             No downloads yet. Paste a URL above or trigger a download in Chrome with the SpliceDM
@@ -872,10 +922,11 @@ export default function App() {
             const isActive =
               item.status === "connecting" ||
               item.status === "downloading" ||
+              item.status === "recovering" ||
               item.status === "merging";
             const canPause =
               item.kind === "http" &&
-              item.status === "downloading" &&
+              (item.status === "downloading" || item.status === "recovering") &&
               item.supportsRanges;
             const canResume =
               item.kind === "http" &&
@@ -898,11 +949,13 @@ export default function App() {
                       {item.fileName}
                     </strong>
                     <span className="mode-tag">
-                      {item.kind === "media"
-                        ? item.stageLabel ?? "yt-dlp"
-                        : item.supportsRanges
-                          ? `${item.segmentCount} segments`
-                          : "Single stream"}
+                      {item.status === "recovering" && item.stageLabel
+                        ? item.stageLabel
+                        : item.kind === "media"
+                          ? item.stageLabel ?? "yt-dlp"
+                          : item.supportsRanges
+                            ? `${item.segmentCount} segments`
+                            : "Single stream"}
                     </span>
                   </div>
                   <span className={`badge badge-${item.status}`}>{item.status}</span>
@@ -952,15 +1005,17 @@ export default function App() {
                   <span>
                     {item.status === "merging"
                       ? "Merging video & audio with ffmpeg..."
-                      : `${formatBytes(item.bytesDownloaded)}${
-                          item.totalBytes !== null
-                            ? ` / ${formatBytes(item.totalBytes)}${
-                                progressPercent !== null
-                                  ? ` (${progressPercent.toFixed(1)}%)`
-                                  : ""
-                              }`
-                            : " downloaded"
-                        }`}
+                      : item.status === "recovering"
+                        ? "Token expired (403) — requesting fresh cookies from Chrome..."
+                        : `${formatBytes(item.bytesDownloaded)}${
+                            item.totalBytes !== null
+                              ? ` / ${formatBytes(item.totalBytes)}${
+                                  progressPercent !== null
+                                    ? ` (${progressPercent.toFixed(1)}%)`
+                                    : ""
+                                }`
+                              : " downloaded"
+                          }`}
                   </span>
                   <span>
                     {item.status === "downloading"
