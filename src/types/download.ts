@@ -1,0 +1,237 @@
+export interface RequestHeaders {
+  cookie?: string | null;
+  userAgent?: string | null;
+  referer?: string | null;
+}
+
+export interface BrowserHandoffEvent {
+  handoffId: string;
+  url: string;
+  filename: string | null;
+  headers: RequestHeaders;
+  tabUrl: string | null;
+  tabTitle: string | null;
+  isMediaStream: boolean;
+}
+
+export interface BridgeStatus {
+  running: boolean;
+  port: number;
+  configPath: string;
+}
+
+export interface SegmentRecord {
+  segmentIndex: number;
+  startByte: number;
+  endByte: number;
+  downloadedBytes: number;
+  completed: boolean;
+}
+
+export type PersistedStatus =
+  | "downloading"
+  | "paused"
+  | "completed"
+  | "cancelled"
+  | "failed";
+
+export interface DownloadRecord {
+  id: string;
+  url: string;
+  fileName: string;
+  outputPath: string;
+  partPath: string;
+  totalBytes: number | null;
+  bytesDownloaded: number;
+  supportsRanges: boolean;
+  segmentCount: number;
+  etag: string | null;
+  lastModified: string | null;
+  status: PersistedStatus;
+  errorMessage: string | null;
+  createdAt: number;
+  updatedAt: number;
+  segments: SegmentRecord[];
+}
+
+export type StreamKind = "hls" | "dash" | "youTube" | "videoSite";
+
+export interface MediaFormat {
+  formatId: string;
+  ext: string;
+  resolution: string;
+  width: number | null;
+  height: number | null;
+  fps: number | null;
+  vcodec: string | null;
+  acodec: string | null;
+  filesizeApprox: number | null;
+  tbrKbps: number | null;
+  hasVideo: boolean;
+  hasAudio: boolean;
+  needsAudioMerge: boolean;
+  note: string | null;
+}
+
+export interface MediaInfo {
+  url: string;
+  streamKind: StreamKind;
+  title: string;
+  uploader: string | null;
+  durationSecs: number | null;
+  thumbnail: string | null;
+  formats: MediaFormat[];
+}
+
+export type DownloadEvent =
+  | {
+      event: "started";
+      data: {
+        downloadId: string;
+        url: string;
+        fileName: string;
+        outputPath: string;
+        totalBytes: number | null;
+        bytesDownloaded: number;
+        supportsRanges: boolean;
+        segmentCount: number;
+        segments: SegmentRecord[];
+      };
+    }
+  | {
+      event: "progress";
+      data: {
+        downloadId: string;
+        bytesDownloaded: number;
+        totalBytes: number | null;
+        speedBytesPerSec: number;
+        segments: SegmentRecord[];
+      };
+    }
+  | {
+      event: "paused";
+      data: {
+        downloadId: string;
+        bytesDownloaded: number;
+        totalBytes: number | null;
+        segments: SegmentRecord[];
+      };
+    }
+  | {
+      event: "finished";
+      data: {
+        downloadId: string;
+        outputPath: string;
+        bytesDownloaded: number;
+        elapsedMs: number;
+      };
+    }
+  | {
+      event: "cancelled";
+      data: {
+        downloadId: string;
+      };
+    }
+  | {
+      event: "failed";
+      data: {
+        downloadId: string;
+        message: string;
+      };
+    };
+
+export type MediaDownloadEvent =
+  | {
+      event: "started";
+      data: {
+        downloadId: string;
+        url: string;
+        title: string;
+        formatId: string;
+        needsAudioMerge: boolean;
+      };
+    }
+  | {
+      event: "progress";
+      data: {
+        downloadId: string;
+        stage: string;
+        bytesDownloaded: number;
+        totalBytes: number | null;
+        speedBytesPerSec: number;
+      };
+    }
+  | {
+      event: "merging";
+      data: {
+        downloadId: string;
+        outputFileName: string;
+      };
+    }
+  | {
+      event: "finished";
+      data: {
+        downloadId: string;
+        fileName: string;
+        outputPath: string;
+        bytesDownloaded: number;
+        elapsedMs: number;
+      };
+    }
+  | {
+      event: "cancelled";
+      data: {
+        downloadId: string;
+      };
+    }
+  | {
+      event: "failed";
+      data: {
+        downloadId: string;
+        message: string;
+      };
+    };
+
+export interface DownloadResult {
+  downloadId: string;
+  fileName: string;
+  outputPath: string;
+  bytesDownloaded: number;
+  elapsedMs: number;
+  segmentCount: number;
+  supportsRanges: boolean;
+}
+
+export interface MediaDownloadResult {
+  downloadId: string;
+  fileName: string;
+  outputPath: string;
+  bytesDownloaded: number;
+  elapsedMs: number;
+  mergedWithFfmpeg: boolean;
+}
+
+export interface DownloadErrorPayload {
+  code: string;
+  message: string;
+}
+
+export type UiDownloadStatus = "connecting" | "merging" | PersistedStatus;
+
+export interface DownloadItemState {
+  id: string;
+  kind: "http" | "media";
+  url: string;
+  fileName: string;
+  outputPath: string | null;
+  totalBytes: number | null;
+  bytesDownloaded: number;
+  speedBps: number;
+  elapsedMs: number | null;
+  supportsRanges: boolean;
+  segmentCount: number;
+  segments: SegmentRecord[];
+  stageLabel: string | null;
+  status: UiDownloadStatus;
+  errorMessage: string | null;
+}

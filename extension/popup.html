@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>SpliceDM</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="popup">
+      <header class="header">
+        <div>
+          <h1>SpliceDM</h1>
+          <p class="subtitle">Browser Companion</p>
+        </div>
+        <span id="status-badge" class="badge badge-offline">Checking...</span>
+      </header>
+
+      <div id="native-error" class="alert hidden"></div>
+
+      <section class="card toggle-row">
+        <div>
+          <div class="label">Intercept Chrome Downloads</div>
+          <div class="hint">Hand off direct downloads + cookies to SpliceDM</div>
+        </div>
+        <label class="switch">
+          <input id="intercept-toggle" type="checkbox" checked />
+          <span class="slider"></span>
+        </label>
+      </section>
+
+      <section class="card">
+        <button id="send-tab-btn" class="btn-primary" type="button">
+          Send Current Page to SpliceDM
+        </button>
+      </section>
+
+      <section class="card">
+        <div class="section-header">
+          <span>Sniffed Media Streams</span>
+          <button id="clear-streams-btn" class="btn-link hidden" type="button">Clear</button>
+        </div>
+        <div id="streams-list" class="streams-list">
+          <p class="empty">No HLS (.m3u8) or DASH (.mpd) streams detected on this tab yet.</p>
+        </div>
+      </section>
+
+      <div id="feedback" class="feedback hidden"></div>
+    </main>
+    <script type="module" src="dist/popup.js"></script>
+  </body>
+</html>

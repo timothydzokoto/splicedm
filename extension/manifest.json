@@ -1,0 +1,39 @@
+{
+  "manifest_version": 3,
+  "name": "SpliceDM Browser Companion",
+  "version": "0.1.0",
+  "description": "Intercepts file downloads and sniffs HLS/DASH media streams for SpliceDM.",
+  "icons": {
+    "32": "icons/32x32.png",
+    "128": "icons/128x128.png"
+  },
+  "permissions": [
+    "downloads",
+    "webRequest",
+    "cookies",
+    "tabs",
+    "storage",
+    "nativeMessaging"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "dist/background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "SpliceDM",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "32": "icons/32x32.png",
+      "128": "icons/128x128.png"
+    }
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "splicedm@splicedm.app",
+      "strict_min_version": "121.0"
+    }
+  }
+}

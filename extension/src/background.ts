@@ -1,0 +1,329 @@
+import type {
+  BrowserHandoff,
+  NativeRequest,
+  NativeResponse,
+  PopupRequest,
+  PopupStateResponse,
+  RequestHeaders,
+  SniffedStream,
+} from "./types";
+
+const NATIVE_HOST_NAME = "com.splicedm.host";
+const STORAGE_INTERCEPT_KEY = "interceptEnabled";
+const MAX_STREAMS_PER_TAB = 25;
+
+// Ephemeral cache of outgoing request headers keyed by Chrome webRequest `requestId`.
+const pendingRequestHeaders = new Map<string, RequestHeaders>();
+
+function sendNative(request: NativeRequest): Promise<NativeResponse> {
+  return new Promise((resolve, reject) => {
+    chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, request, (response: unknown) => {
+      const err = chrome.runtime.lastError;
+      if (err) {
+        reject(new Error(err.message ?? "Native messaging host error"));
+        return;
+      }
+      resolve(response as NativeResponse);
+    });
+  });
+}
+
+async function isInterceptEnabled(): Promise<boolean> {
+  const data = await chrome.storage.local.get(STORAGE_INTERCEPT_KEY);
+  return data[STORAGE_INTERCEPT_KEY] !== false;
+}
+
+async function collectCookiesForUrl(url: string): Promise<string | undefined> {
+  try {
+    const cookies = await chrome.cookies.getAll({ url });
+    if (!cookies.length) return undefined;
+    return cookies.map((c) => `${c.name}=${c.value}`).join("; ");
+  } catch {
+    return undefined;
+  }
+}
+
+function classifyMediaStream(
+  url: string,
+  contentType?: string,
+): "hls" | "dash" | null {
+  const lowerUrl = url.toLowerCase();
+  const lowerCt = (contentType ?? "").toLowerCase();
+
+  if (
+    lowerCt.includes("application/vnd.apple.mpegurl") ||
+    lowerCt.includes("application/x-mpegurl") ||
+    lowerCt.includes("audio/mpegurl") ||
+    /\.m3u8(\?|$|\/)/i.test(lowerUrl)
+  ) {
+    return "hls";
+  }
+
+  if (
+    lowerCt.includes("application/dash+xml") ||
+    /\.mpd(\?|$|\/)/i.test(lowerUrl)
+  ) {
+    return "dash";
+  }
+
+  return null;
+}
+
+function tabStreamsKey(tabId: number): string {
+  return `streams:${tabId}`;
+}
+
+async function getTabStreams(tabId: number): Promise<SniffedStream[]> {
+  const key = tabStreamsKey(tabId);
+  const data = await chrome.storage.session.get(key);
+  return (data[key] as SniffedStream[] | undefined) ?? [];
+}
+
+async function setTabStreams(tabId: number, streams: SniffedStream[]): Promise<void> {
+  const key = tabStreamsKey(tabId);
+  await chrome.storage.session.set({ [key]: streams });
+  await updateTabBadge(tabId, streams.length);
+}
+
+async function updateTabBadge(tabId: number, count: number): Promise<void> {
+  try {
+    await chrome.action.setBadgeText({
+      tabId,
+      text: count > 0 ? String(count) : "",
+    });
+    if (count > 0) {
+      await chrome.action.setBadgeBackgroundColor({
+        tabId,
+        color: "#2f81f7",
+      });
+    }
+  } catch {
+    // Tab may have closed between detection and badge update.
+  }
+}
+
+// 1. Intercept browser file downloads and hand off URL + cookies + User-Agent to SpliceDM.
+chrome.downloads.onCreated.addListener((item) => {
+  void handleCreatedDownload(item);
+});
+
+async function handleCreatedDownload(item: chrome.downloads.DownloadItem): Promise<void> {
+  const targetUrl = item.finalUrl || item.url;
+  if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) {
+    return;
+  }
+
+  if (!(await isInterceptEnabled())) {
+    return;
+  }
+
+  const cookie = await collectCookiesForUrl(targetUrl);
+  const handoff: BrowserHandoff = {
+    url: targetUrl,
+    filename: item.filename || undefined,
+    headers: {
+      cookie,
+      userAgent: navigator.userAgent,
+      referer: item.referrer || undefined,
+    },
+    isMediaStream: false,
+  };
+
+  try {
+    const response = await sendNative({
+      type: "handoffDownload",
+      ...handoff,
+    });
+
+    if (response.type === "accepted") {
+      try {
+        await chrome.downloads.cancel(item.id);
+        await chrome.downloads.erase({ id: item.id });
+      } catch {
+        // Ignore if download completed before cancel arrived.
+      }
+    }
+    // If desktop app is offline (response.type === "error"), allow Chrome to proceed normally.
+  } catch {
+    // Native host not installed or unreachable: never block Chrome's fallback download.
+  }
+}
+
+// 2. Capture outgoing request headers so sniffed HLS/DASH streams carry real Referer/UA/Cookie.
+chrome.webRequest.onBeforeSendHeaders.addListener(
+  (details) => {
+    if (details.tabId < 0 || !details.requestHeaders) return;
+    const captured: RequestHeaders = {};
+    for (const h of details.requestHeaders) {
+      const name = h.name.toLowerCase();
+      if (name === "referer" && h.value) captured.referer = h.value;
+      if (name === "user-agent" && h.value) captured.userAgent = h.value;
+      if (name === "cookie" && h.value) captured.cookie = h.value;
+    }
+    if (captured.referer || captured.userAgent || captured.cookie) {
+      pendingRequestHeaders.set(details.requestId, captured);
+      if (pendingRequestHeaders.size > 400) {
+        const firstKey = pendingRequestHeaders.keys().next().value;
+        if (firstKey) pendingRequestHeaders.delete(firstKey);
+      }
+    }
+  },
+  { urls: ["<all_urls>"] },
+  ["requestHeaders"],
+);
+
+// 3. Sniff HLS (.m3u8) and DASH (.mpd) manifests from network responses.
+chrome.webRequest.onHeadersReceived.addListener(
+  (details) => {
+    const capturedHeaders = pendingRequestHeaders.get(details.requestId) ?? {};
+    pendingRequestHeaders.delete(details.requestId);
+
+    if (details.tabId < 0 || details.statusCode < 200 || details.statusCode >= 400) {
+      return;
+    }
+
+    const contentType = details.responseHeaders?.find(
+      (h) => h.name.toLowerCase() === "content-type",
+    )?.value;
+
+    const kind = classifyMediaStream(details.url, contentType);
+    if (!kind) return;
+
+    void recordSniffedStream(details.tabId, details.url, kind, contentType, capturedHeaders);
+  },
+  { urls: ["<all_urls>"] },
+  ["responseHeaders"],
+);
+
+async function recordSniffedStream(
+  tabId: number,
+  url: string,
+  kind: "hls" | "dash",
+  contentType: string | undefined,
+  capturedHeaders: RequestHeaders,
+): Promise<void> {
+  const existing = await getTabStreams(tabId);
+  if (existing.some((entry) => entry.url === url)) {
+    return;
+  }
+
+  let tabUrl: string | undefined;
+  let tabTitle: string | undefined;
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    tabUrl = tab.url;
+    tabTitle = tab.title;
+  } catch {
+    // Tab unavailable.
+  }
+
+  const cookie = capturedHeaders.cookie ?? (await collectCookiesForUrl(url));
+  const entry: SniffedStream = {
+    url,
+    kind,
+    contentType,
+    headers: {
+      cookie,
+      userAgent: capturedHeaders.userAgent ?? navigator.userAgent,
+      referer: capturedHeaders.referer ?? tabUrl,
+    },
+    tabUrl,
+    tabTitle,
+    detectedAt: Date.now(),
+  };
+
+  const next = [entry, ...existing].slice(0, MAX_STREAMS_PER_TAB);
+  await setTabStreams(tabId, next);
+}
+
+// Clear sniffed streams when a tab navigates to a new page or closes.
+chrome.tabs.onRemoved.addListener((tabId) => {
+  void chrome.storage.session.remove(tabStreamsKey(tabId));
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.status === "loading" && changeInfo.url) {
+    void setTabStreams(tabId, []);
+  }
+});
+
+// 4. Popup IPC message handler.
+chrome.runtime.onMessage.addListener((message: PopupRequest, _sender, sendResponse) => {
+  void handlePopupMessage(message)
+    .then(sendResponse)
+    .catch((err: unknown) => {
+      sendResponse({
+        type: "error",
+        code: "EXTENSION_ERROR",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    });
+  return true;
+});
+
+async function handlePopupMessage(message: PopupRequest): Promise<unknown> {
+  switch (message.type) {
+    case "getPopupState": {
+      const interceptEnabled = await isInterceptEnabled();
+      const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      const activeTabId = activeTab?.id ?? null;
+      const streams = activeTabId !== null ? await getTabStreams(activeTabId) : [];
+
+      let desktopConnected = false;
+      let desktopVersion: string | undefined;
+      let nativeError: string | undefined;
+
+      try {
+        const pong = await sendNative({ type: "ping" });
+        if (pong.type === "pong") {
+          desktopConnected = pong.desktopConnected;
+          desktopVersion = pong.version;
+        } else if (pong.type === "error") {
+          nativeError = pong.message;
+        }
+      } catch (err) {
+        nativeError = err instanceof Error ? err.message : "Native host not registered";
+      }
+
+      const state: PopupStateResponse = {
+        interceptEnabled,
+        desktopConnected,
+        desktopVersion,
+        nativeError,
+        activeTabId,
+        activeTabUrl: activeTab?.url ?? null,
+        activeTabTitle: activeTab?.title ?? null,
+        streams,
+      };
+      return state;
+    }
+
+    case "setInterceptEnabled": {
+      await chrome.storage.local.set({ [STORAGE_INTERCEPT_KEY]: message.enabled });
+      return { ok: true };
+    }
+
+    case "handoffUrl": {
+      const cookie = message.headers?.cookie ?? (await collectCookiesForUrl(message.url));
+      const headers: RequestHeaders = {
+        cookie,
+        userAgent: message.headers?.userAgent ?? navigator.userAgent,
+        referer: message.headers?.referer ?? message.tabUrl,
+      };
+
+      return sendNative({
+        type: "handoffDownload",
+        url: message.url,
+        headers,
+        tabUrl: message.tabUrl,
+        tabTitle: message.tabTitle,
+        isMediaStream: message.isMediaStream,
+      });
+    }
+
+    case "clearStreams": {
+      await setTabStreams(message.tabId, []);
+      return { ok: true };
+    }
+  }
+}

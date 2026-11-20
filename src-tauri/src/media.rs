@@ -1,0 +1,1177 @@
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+use tauri::AppHandle;
+use tauri_plugin_shell::process::CommandEvent;
+use tauri_plugin_shell::ShellExt;
+use tokio::fs;
+use tokio::sync::{mpsc, watch};
+use url::Url;
+
+use crate::downloader::{resolve_unique_path, sanitize_filename};
+use crate::error::DownloadError;
+use crate::protocol::RequestHeaders;
+use crate::state::ControlSignal;
+
+const PROGRESS_MARKER: &str = "SPLICEDM_PROGRESS|";
+
+/// Category of streaming media URL detected by SpliceDM.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum StreamKind {
+    Hls,
+    Dash,
+    YouTube,
+    VideoSite,
+}
+
+/// Normalized quality/format entry extracted from `yt-dlp --dump-single-json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaFormat {
+    pub format_id: String,
+    pub ext: String,
+    pub resolution: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub fps: Option<f64>,
+    pub vcodec: Option<String>,
+    pub acodec: Option<String>,
+    pub filesize_approx: Option<u64>,
+    pub tbr_kbps: Option<f64>,
+    pub has_video: bool,
+    pub has_audio: bool,
+    pub needs_audio_merge: bool,
+    pub note: Option<String>,
+}
+
+/// Metadata and available stream formats returned by `inspect_media_formats`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaInfo {
+    pub url: String,
+    pub stream_kind: StreamKind,
+    pub title: String,
+    pub uploader: Option<String>,
+    pub duration_secs: Option<f64>,
+    pub thumbnail: Option<String>,
+    pub formats: Vec<MediaFormat>,
+}
+
+/// Parameters for downloading (and optionally merging) a media stream via sidecars.
+#[derive(Debug, Clone)]
+pub struct MediaDownloadRequest {
+    pub download_id: String,
+    pub url: String,
+    pub output_dir: PathBuf,
+    pub format_id: String,
+    pub audio_format_id: Option<String>,
+    pub needs_audio_merge: bool,
+    pub title: Option<String>,
+    pub preferred_ext: Option<String>,
+    pub headers: RequestHeaders,
+}
+
+/// Real-time lifecycle and progress events emitted during a sidecar media download.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase", tag = "event", content = "data")]
+pub enum MediaDownloadEvent {
+    #[serde(rename_all = "camelCase")]
+    Started {
+        download_id: String,
+        url: String,
+        title: String,
+        format_id: String,
+        needs_audio_merge: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    Progress {
+        download_id: String,
+        stage: String,
+        bytes_downloaded: u64,
+        total_bytes: Option<u64>,
+        speed_bytes_per_sec: f64,
+    },
+    #[serde(rename_all = "camelCase")]
+    Merging {
+        download_id: String,
+        output_file_name: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Finished {
+        download_id: String,
+        file_name: String,
+        output_path: String,
+        bytes_downloaded: u64,
+        elapsed_ms: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    Cancelled { download_id: String },
+    #[serde(rename_all = "camelCase")]
+    Failed {
+        download_id: String,
+        message: String,
+    },
+}
+
+/// Final summary returned when a sidecar media download & merge completes.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaDownloadResult {
+    pub download_id: String,
+    pub file_name: String,
+    pub output_path: String,
+    pub bytes_downloaded: u64,
+    pub elapsed_ms: u64,
+    pub merged_with_ffmpeg: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct YtDlpProgress {
+    pub bytes_downloaded: u64,
+    pub total_bytes: Option<u64>,
+    pub speed_bytes_per_sec: f64,
+}
+
+/// Detects whether a URL points to a streaming manifest (`.m3u8`, `.mpd`) or a
+/// known streaming video platform (YouTube, Vimeo, Twitch, etc.).
+pub fn detect_stream_url(raw_url: &str) -> Option<StreamKind> {
+    let parsed = Url::parse(raw_url.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+
+    let path_lower = parsed.path().to_ascii_lowercase();
+    if path_lower.ends_with(".m3u8") || path_lower.contains(".m3u8/") {
+        return Some(StreamKind::Hls);
+    }
+    if path_lower.ends_with(".mpd") || path_lower.contains(".mpd/") {
+        return Some(StreamKind::Dash);
+    }
+
+    // Some CDNs put the manifest name inside a query parameter (e.g., `?file=index.m3u8`).
+    if let Some(query) = parsed.query() {
+        let query_lower = query.to_ascii_lowercase();
+        if query_lower.contains(".m3u8") {
+            return Some(StreamKind::Hls);
+        }
+        if query_lower.contains(".mpd") {
+            return Some(StreamKind::Dash);
+        }
+    }
+
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host_matches(&host, "youtube.com")
+        || host_matches(&host, "youtu.be")
+        || host_matches(&host, "youtube-nocookie.com")
+    {
+        return Some(StreamKind::YouTube);
+    }
+
+    const VIDEO_HOSTS: &[&str] = &[
+        "vimeo.com",
+        "twitch.tv",
+        "dailymotion.com",
+        "dai.ly",
+        "tiktok.com",
+        "soundcloud.com",
+        "bilibili.com",
+        "rumble.com",
+    ];
+
+    if VIDEO_HOSTS.iter().any(|domain| host_matches(&host, domain)) {
+        return Some(StreamKind::VideoSite);
+    }
+
+    None
+}
+
+fn host_matches(host: &str, domain: &str) -> bool {
+    if host == domain {
+        return true;
+    }
+    host.strip_suffix(domain)
+        .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+/// Runs the bundled `yt-dlp` sidecar with `--dump-single-json` to extract title,
+/// metadata, and all downloadable quality formats without downloading media bytes.
+pub async fn inspect_media_formats(
+    app: &AppHandle,
+    raw_url: &str,
+    headers: &RequestHeaders,
+) -> Result<MediaInfo, DownloadError> {
+    let trimmed = raw_url.trim();
+    let parsed = Url::parse(trimmed).map_err(|err| DownloadError::InvalidUrl {
+        url: trimmed.to_owned(),
+        reason: err.to_string(),
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(DownloadError::UnsupportedScheme {
+            scheme: parsed.scheme().to_owned(),
+        });
+    }
+
+    let stream_kind = detect_stream_url(trimmed).unwrap_or(StreamKind::VideoSite);
+
+    let sidecar = app
+        .shell()
+        .sidecar("yt-dlp")
+        .map_err(|err| DownloadError::Sidecar {
+            binary: "yt-dlp",
+            message: err.to_string(),
+        })?;
+
+    let mut args = vec![
+        "--dump-single-json".to_owned(),
+        "--no-playlist".to_owned(),
+        "--no-warnings".to_owned(),
+        "--skip-download".to_owned(),
+    ];
+    append_ytdlp_header_args(&mut args, headers);
+    args.push(trimmed.to_owned());
+
+    let output = sidecar
+        .args(args)
+        .output()
+        .await
+        .map_err(|err| DownloadError::Sidecar {
+            binary: "yt-dlp",
+            message: err.to_string(),
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let detail = if stderr.is_empty() {
+            format!("exited with status {:?}", output.status.code())
+        } else {
+            stderr
+        };
+        return Err(DownloadError::Sidecar {
+            binary: "yt-dlp",
+            message: detail,
+        });
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_ytdlp_info_json(&stdout, trimmed, stream_kind)
+}
+
+/// Downloads a streaming URL using the bundled `yt-dlp` sidecar and merges separate
+/// video/audio streams (or remuxes raw `.ts` HLS output) using the bundled `ffmpeg` sidecar.
+pub async fn download_media_stream(
+    app: &AppHandle,
+    request: MediaDownloadRequest,
+    progress_tx: mpsc::Sender<MediaDownloadEvent>,
+    mut control_rx: watch::Receiver<ControlSignal>,
+) -> Result<MediaDownloadResult, DownloadError> {
+    let trimmed_url = request.url.trim().to_owned();
+    let parsed = Url::parse(&trimmed_url).map_err(|err| DownloadError::InvalidUrl {
+        url: trimmed_url.clone(),
+        reason: err.to_string(),
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(DownloadError::UnsupportedScheme {
+            scheme: parsed.scheme().to_owned(),
+        });
+    }
+
+    if is_cancelled(&control_rx) {
+        let _ = progress_tx
+            .send(MediaDownloadEvent::Cancelled {
+                download_id: request.download_id.clone(),
+            })
+            .await;
+        return Err(DownloadError::Cancelled);
+    }
+
+    let started_at = Instant::now();
+    let display_title = request
+        .title
+        .clone()
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| "media_stream".to_owned());
+    let base_stem = sanitize_filename(&display_title);
+
+    fs::create_dir_all(&request.output_dir).await?;
+
+    let short_id: String = request
+        .download_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect();
+    let temp_dir = request.output_dir.join(format!(".splicedm-tmp-{short_id}"));
+    fs::create_dir_all(&temp_dir).await?;
+
+    let _ = progress_tx
+        .send(MediaDownloadEvent::Started {
+            download_id: request.download_id.clone(),
+            url: trimmed_url.clone(),
+            title: display_title.clone(),
+            format_id: request.format_id.clone(),
+            needs_audio_merge: request.needs_audio_merge,
+        })
+        .await;
+
+    let outcome = execute_sidecar_pipeline(
+        app,
+        &request,
+        &trimmed_url,
+        &base_stem,
+        &temp_dir,
+        &progress_tx,
+        &mut control_rx,
+    )
+    .await;
+
+    // Always clean up temporary staging files regardless of outcome.
+    let _ = fs::remove_dir_all(&temp_dir).await;
+
+    match outcome {
+        Ok((final_path, merged_with_ffmpeg)) => {
+            let bytes_downloaded = fs::metadata(&final_path)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let file_name = final_path
+                .file_name()
+                .and_then(OsStr::to_str)
+                .unwrap_or(&base_stem)
+                .to_owned();
+            let output_path = final_path.to_string_lossy().into_owned();
+            let elapsed_ms = started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+
+            let _ = progress_tx
+                .send(MediaDownloadEvent::Finished {
+                    download_id: request.download_id.clone(),
+                    file_name: file_name.clone(),
+                    output_path: output_path.clone(),
+                    bytes_downloaded,
+                    elapsed_ms,
+                })
+                .await;
+
+            Ok(MediaDownloadResult {
+                download_id: request.download_id,
+                file_name,
+                output_path,
+                bytes_downloaded,
+                elapsed_ms,
+                merged_with_ffmpeg,
+            })
+        }
+        Err(DownloadError::Cancelled) => {
+            let _ = progress_tx
+                .send(MediaDownloadEvent::Cancelled {
+                    download_id: request.download_id,
+                })
+                .await;
+            Err(DownloadError::Cancelled)
+        }
+        Err(err) => {
+            let _ = progress_tx
+                .send(MediaDownloadEvent::Failed {
+                    download_id: request.download_id,
+                    message: err.to_string(),
+                })
+                .await;
+            Err(err)
+        }
+    }
+}
+
+async fn execute_sidecar_pipeline(
+    app: &AppHandle,
+    request: &MediaDownloadRequest,
+    url: &str,
+    base_stem: &str,
+    temp_dir: &Path,
+    progress_tx: &mpsc::Sender<MediaDownloadEvent>,
+    control_rx: &mut watch::Receiver<ControlSignal>,
+) -> Result<(PathBuf, bool), DownloadError> {
+    if request.needs_audio_merge {
+        let video_template = temp_dir.join("video.%(ext)s");
+        run_ytdlp_download(
+            app,
+            url,
+            &request.format_id,
+            &video_template,
+            &request.headers,
+            &request.download_id,
+            "video",
+            progress_tx,
+            control_rx,
+        )
+        .await?;
+
+        let video_file = find_staged_file(temp_dir, "video.").await?;
+        let video_ext = file_ext_lower(&video_file);
+
+        let audio_selector = match request.audio_format_id.as_deref() {
+            Some(id) if !id.trim().is_empty() => id.trim().to_owned(),
+            _ if video_ext == "mp4" || video_ext == "m4v" => {
+                "bestaudio[ext=m4a]/bestaudio".to_owned()
+            }
+            _ => "bestaudio".to_owned(),
+        };
+
+        let audio_template = temp_dir.join("audio.%(ext)s");
+        run_ytdlp_download(
+            app,
+            url,
+            &audio_selector,
+            &audio_template,
+            &request.headers,
+            &request.download_id,
+            "audio",
+            progress_tx,
+            control_rx,
+        )
+        .await?;
+
+        let audio_file = find_staged_file(temp_dir, "audio.").await?;
+        let audio_ext = file_ext_lower(&audio_file);
+
+        let container = choose_merge_container(&video_ext, &audio_ext);
+        let desired_name = format!("{base_stem}.{container}");
+        let final_path =
+            resolve_unique_path(&request.output_dir, &desired_name, &request.download_id).await;
+        let final_name = final_path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .unwrap_or(&desired_name)
+            .to_owned();
+
+        let _ = progress_tx
+            .send(MediaDownloadEvent::Merging {
+                download_id: request.download_id.clone(),
+                output_file_name: final_name,
+            })
+            .await;
+
+        let staged_merged = temp_dir.join(format!("merged.{container}"));
+        run_ffmpeg_merge(app, &video_file, &audio_file, &staged_merged, container, control_rx)
+            .await?;
+
+        fs::rename(&staged_merged, &final_path).await?;
+        Ok((final_path, true))
+    } else {
+        let single_template = temp_dir.join("media.%(ext)s");
+        let selector = if request.format_id.trim().is_empty() {
+            "best".to_owned()
+        } else {
+            request.format_id.trim().to_owned()
+        };
+
+        run_ytdlp_download(
+            app,
+            url,
+            &selector,
+            &single_template,
+            &request.headers,
+            &request.download_id,
+            "stream",
+            progress_tx,
+            control_rx,
+        )
+        .await?;
+
+        let downloaded_file = find_staged_file(temp_dir, "media.").await?;
+        let downloaded_ext = file_ext_lower(&downloaded_file);
+
+        // Raw MPEG-TS outputs from HLS `.m3u8` streams remux cleanly into `.mp4` via ffmpeg.
+        if downloaded_ext == "ts" {
+            let desired_name = format!("{base_stem}.mp4");
+            let final_path =
+                resolve_unique_path(&request.output_dir, &desired_name, &request.download_id).await;
+            let final_name = final_path
+                .file_name()
+                .and_then(OsStr::to_str)
+                .unwrap_or(&desired_name)
+                .to_owned();
+
+            let _ = progress_tx
+                .send(MediaDownloadEvent::Merging {
+                    download_id: request.download_id.clone(),
+                    output_file_name: final_name,
+                })
+                .await;
+
+            let staged_mp4 = temp_dir.join("remuxed.mp4");
+            if run_ffmpeg_remux_ts(app, &downloaded_file, &staged_mp4, control_rx)
+                .await
+                .is_ok()
+            {
+                fs::rename(&staged_mp4, &final_path).await?;
+                return Ok((final_path, true));
+            }
+        }
+
+        let ext = if downloaded_ext.is_empty() {
+            request
+                .preferred_ext
+                .as_deref()
+                .unwrap_or("mp4")
+                .to_owned()
+        } else {
+            downloaded_ext
+        };
+        let desired_name = format!("{base_stem}.{ext}");
+        let final_path =
+            resolve_unique_path(&request.output_dir, &desired_name, &request.download_id).await;
+        fs::rename(&downloaded_file, &final_path).await?;
+        Ok((final_path, false))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ytdlp_download(
+    app: &AppHandle,
+    url: &str,
+    format_selector: &str,
+    output_template: &Path,
+    headers: &RequestHeaders,
+    download_id: &str,
+    stage: &str,
+    progress_tx: &mpsc::Sender<MediaDownloadEvent>,
+    control_rx: &mut watch::Receiver<ControlSignal>,
+) -> Result<(), DownloadError> {
+    let output_str = output_template.to_string_lossy().into_owned();
+    let progress_template = format!(
+        "download:{PROGRESS_MARKER}%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s"
+    );
+
+    let sidecar = app
+        .shell()
+        .sidecar("yt-dlp")
+        .map_err(|err| DownloadError::Sidecar {
+            binary: "yt-dlp",
+            message: err.to_string(),
+        })?;
+
+    let mut args = vec![
+        "--no-playlist".to_owned(),
+        "--no-warnings".to_owned(),
+        "--newline".to_owned(),
+        "--no-part".to_owned(),
+        "--progress-template".to_owned(),
+        progress_template,
+        "-f".to_owned(),
+        format_selector.to_owned(),
+        "-o".to_owned(),
+        output_str,
+    ];
+    append_ytdlp_header_args(&mut args, headers);
+    args.push(url.to_owned());
+
+    let (mut rx, child) = sidecar
+        .args(args)
+        .spawn()
+        .map_err(|err| DownloadError::Sidecar {
+            binary: "yt-dlp",
+            message: err.to_string(),
+        })?;
+
+    let mut stderr_lines: Vec<String> = Vec::new();
+    let mut exit_code: Option<i32> = None;
+
+    loop {
+        tokio::select! {
+            biased;
+            true = wait_cancelled(control_rx) => {
+                let _ = child.kill();
+                return Err(DownloadError::Cancelled);
+            }
+            event = rx.recv() => {
+                match event {
+                    Some(CommandEvent::Stdout(bytes)) => {
+                        let text = String::from_utf8_lossy(&bytes);
+                        for line in text.lines() {
+                            if let Some(prog) = parse_ytdlp_progress_line(line) {
+                                let _ = progress_tx
+                                    .send(MediaDownloadEvent::Progress {
+                                        download_id: download_id.to_owned(),
+                                        stage: stage.to_owned(),
+                                        bytes_downloaded: prog.bytes_downloaded,
+                                        total_bytes: prog.total_bytes,
+                                        speed_bytes_per_sec: prog.speed_bytes_per_sec,
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                    Some(CommandEvent::Stderr(bytes)) => {
+                        let text = String::from_utf8_lossy(&bytes);
+                        for line in text.lines() {
+                            let trimmed = line.trim();
+                            if !trimmed.is_empty() {
+                                stderr_lines.push(trimmed.to_owned());
+                                if stderr_lines.len() > 12 {
+                                    stderr_lines.remove(0);
+                                }
+                            }
+                        }
+                    }
+                    Some(CommandEvent::Error(err_msg)) => {
+                        return Err(DownloadError::Sidecar {
+                            binary: "yt-dlp",
+                            message: err_msg,
+                        });
+                    }
+                    Some(CommandEvent::Terminated(payload)) => {
+                        exit_code = payload.code;
+                        break;
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        }
+    }
+
+    if exit_code == Some(0) {
+        Ok(())
+    } else {
+        let detail = if stderr_lines.is_empty() {
+            format!("exited with code {exit_code:?}")
+        } else {
+            stderr_lines.join(" | ")
+        };
+        Err(DownloadError::Sidecar {
+            binary: "yt-dlp",
+            message: detail,
+        })
+    }
+}
+
+async fn run_ffmpeg_merge(
+    app: &AppHandle,
+    video_path: &Path,
+    audio_path: &Path,
+    output_path: &Path,
+    container: &str,
+    control_rx: &mut watch::Receiver<ControlSignal>,
+) -> Result<(), DownloadError> {
+    let video_str = video_path.to_string_lossy().into_owned();
+    let audio_str = audio_path.to_string_lossy().into_owned();
+    let out_str = output_path.to_string_lossy().into_owned();
+
+    let mut args = vec![
+        "-y".to_owned(),
+        "-hide_banner".to_owned(),
+        "-loglevel".to_owned(),
+        "error".to_owned(),
+        "-i".to_owned(),
+        video_str,
+        "-i".to_owned(),
+        audio_str,
+        "-map".to_owned(),
+        "0:v:0".to_owned(),
+        "-map".to_owned(),
+        "1:a:0".to_owned(),
+        "-c".to_owned(),
+        "copy".to_owned(),
+    ];
+
+    if container == "mp4" {
+        args.push("-movflags".to_owned());
+        args.push("+faststart".to_owned());
+    }
+    args.push(out_str);
+
+    run_ffmpeg_sidecar(app, args, control_rx).await
+}
+
+async fn run_ffmpeg_remux_ts(
+    app: &AppHandle,
+    input_path: &Path,
+    output_path: &Path,
+    control_rx: &mut watch::Receiver<ControlSignal>,
+) -> Result<(), DownloadError> {
+    let args = vec![
+        "-y".to_owned(),
+        "-hide_banner".to_owned(),
+        "-loglevel".to_owned(),
+        "error".to_owned(),
+        "-i".to_owned(),
+        input_path.to_string_lossy().into_owned(),
+        "-c".to_owned(),
+        "copy".to_owned(),
+        "-bsf:a".to_owned(),
+        "aac_adtstoasc".to_owned(),
+        "-movflags".to_owned(),
+        "+faststart".to_owned(),
+        output_path.to_string_lossy().into_owned(),
+    ];
+
+    run_ffmpeg_sidecar(app, args, control_rx).await
+}
+
+async fn run_ffmpeg_sidecar(
+    app: &AppHandle,
+    args: Vec<String>,
+    control_rx: &mut watch::Receiver<ControlSignal>,
+) -> Result<(), DownloadError> {
+    let sidecar = app
+        .shell()
+        .sidecar("ffmpeg")
+        .map_err(|err| DownloadError::Sidecar {
+            binary: "ffmpeg",
+            message: err.to_string(),
+        })?;
+
+    let (mut rx, child) = sidecar
+        .args(args)
+        .spawn()
+        .map_err(|err| DownloadError::Sidecar {
+            binary: "ffmpeg",
+            message: err.to_string(),
+        })?;
+
+    let mut stderr_lines: Vec<String> = Vec::new();
+    let mut exit_code: Option<i32> = None;
+
+    loop {
+        tokio::select! {
+            biased;
+            true = wait_cancelled(control_rx) => {
+                let _ = child.kill();
+                return Err(DownloadError::Cancelled);
+            }
+            event = rx.recv() => {
+                match event {
+                    Some(CommandEvent::Stderr(bytes)) => {
+                        let text = String::from_utf8_lossy(&bytes);
+                        for line in text.lines() {
+                            let trimmed = line.trim();
+                            if !trimmed.is_empty() {
+                                stderr_lines.push(trimmed.to_owned());
+                                if stderr_lines.len() > 12 {
+                                    stderr_lines.remove(0);
+                                }
+                            }
+                        }
+                    }
+                    Some(CommandEvent::Error(err_msg)) => {
+                        return Err(DownloadError::Sidecar {
+                            binary: "ffmpeg",
+                            message: err_msg,
+                        });
+                    }
+                    Some(CommandEvent::Terminated(payload)) => {
+                        exit_code = payload.code;
+                        break;
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        }
+    }
+
+    if exit_code == Some(0) {
+        Ok(())
+    } else {
+        let detail = if stderr_lines.is_empty() {
+            format!("exited with code {exit_code:?}")
+        } else {
+            stderr_lines.join(" | ")
+        };
+        Err(DownloadError::Sidecar {
+            binary: "ffmpeg",
+            message: detail,
+        })
+    }
+}
+
+async fn find_staged_file(temp_dir: &Path, prefix: &str) -> Result<PathBuf, DownloadError> {
+    let mut entries = fs::read_dir(temp_dir).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with(prefix)
+            && !name_str.ends_with(".part")
+            && !name_str.ends_with(".ytdl")
+        {
+            return Ok(entry.path());
+        }
+    }
+
+    Err(DownloadError::Sidecar {
+        binary: "yt-dlp",
+        message: format!("Expected downloaded stream starting with '{prefix}' was not created"),
+    })
+}
+
+fn append_ytdlp_header_args(args: &mut Vec<String>, headers: &RequestHeaders) {
+    let clean = headers.sanitized();
+    if let Some(ua) = clean.user_agent {
+        args.push("--user-agent".to_owned());
+        args.push(ua);
+    }
+    if let Some(referer) = clean.referer {
+        args.push("--referer".to_owned());
+        args.push(referer);
+    }
+    if let Some(cookie) = clean.cookie {
+        args.push("--add-header".to_owned());
+        args.push(format!("Cookie: {cookie}"));
+    }
+}
+
+fn file_ext_lower(path: &Path) -> String {
+    path.extension()
+        .and_then(OsStr::to_str)
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// Chooses the cleanest lossless container for `-c copy` merging in `ffmpeg`.
+/// MP4 accepts H.264/H.265 + AAC/M4A; MKV losslessly accepts any codec combination (VP9/AV1/Opus).
+pub fn choose_merge_container(video_ext: &str, audio_ext: &str) -> &'static str {
+    let v = video_ext.to_ascii_lowercase();
+    let a = audio_ext.to_ascii_lowercase();
+    if matches!(v.as_str(), "mp4" | "m4v") && matches!(a.as_str(), "m4a" | "mp4" | "aac") {
+        "mp4"
+    } else {
+        "mkv"
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawYtDlpInfo {
+    title: Option<String>,
+    uploader: Option<String>,
+    channel: Option<String>,
+    duration: Option<f64>,
+    thumbnail: Option<String>,
+    formats: Option<Vec<RawYtDlpFormat>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawYtDlpFormat {
+    format_id: Option<String>,
+    ext: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    fps: Option<f64>,
+    vcodec: Option<String>,
+    acodec: Option<String>,
+    filesize: Option<u64>,
+    filesize_approx: Option<u64>,
+    tbr: Option<f64>,
+    format_note: Option<String>,
+}
+
+/// Parses raw stdout JSON from `yt-dlp --dump-single-json` into a clean, sorted `MediaInfo`.
+pub fn parse_ytdlp_info_json(
+    raw_json: &str,
+    url: &str,
+    stream_kind: StreamKind,
+) -> Result<MediaInfo, DownloadError> {
+    let parsed: RawYtDlpInfo = serde_json::from_str(raw_json)
+        .map_err(|err| DownloadError::MediaParse(err.to_string()))?;
+
+    let mut formats: Vec<MediaFormat> = Vec::new();
+    for raw in parsed.formats.unwrap_or_default() {
+        let Some(format_id) = raw.format_id.filter(|s| !s.trim().is_empty()) else {
+            continue;
+        };
+        let ext = raw.ext.unwrap_or_else(|| "mp4".to_owned());
+        if ext.eq_ignore_ascii_case("mhtml") {
+            continue;
+        }
+
+        let vcodec = normalize_codec(raw.vcodec);
+        let acodec = normalize_codec(raw.acodec);
+
+        // Some HLS/DASH manifests omit explicit codec strings even for valid muxed video streams.
+        let explicit_none_video = vcodec.as_deref() == Some("none");
+        let explicit_none_audio = acodec.as_deref() == Some("none");
+
+        let has_video = if explicit_none_video {
+            false
+        } else {
+            vcodec.is_some() || raw.height.is_some() || raw.width.is_some()
+        };
+        let has_audio = if explicit_none_audio {
+            false
+        } else {
+            acodec.is_some() || (!has_video && matches!(ext.as_str(), "m4a" | "mp3" | "opus" | "webm" | "aac" | "flac"))
+        };
+
+        if !has_video && !has_audio {
+            continue;
+        }
+
+        let resolution = match (raw.width, raw.height) {
+            (Some(w), Some(h)) => format!("{w}x{h}"),
+            (None, Some(h)) => format!("{h}p"),
+            _ if has_audio && !has_video => "Audio only".to_owned(),
+            _ => raw
+                .format_note
+                .clone()
+                .unwrap_or_else(|| "Stream".to_owned()),
+        };
+
+        formats.push(MediaFormat {
+            format_id,
+            ext,
+            resolution,
+            width: raw.width,
+            height: raw.height,
+            fps: raw.fps,
+            vcodec: vcodec.filter(|c| c != "none"),
+            acodec: acodec.filter(|c| c != "none"),
+            filesize_approx: raw.filesize.or(raw.filesize_approx),
+            tbr_kbps: raw.tbr,
+            has_video,
+            has_audio,
+            needs_audio_merge: has_video && !has_audio,
+            note: raw.format_note,
+        });
+    }
+
+    // Sort: highest video resolution first, then highest bitrate; audio-only entries at the end.
+    formats.sort_by(|a, b| {
+        b.has_video
+            .cmp(&a.has_video)
+            .then_with(|| b.height.unwrap_or(0).cmp(&a.height.unwrap_or(0)))
+            .then_with(|| {
+                b.tbr_kbps
+                    .unwrap_or(0.0)
+                    .total_cmp(&a.tbr_kbps.unwrap_or(0.0))
+            })
+    });
+
+    Ok(MediaInfo {
+        url: url.to_owned(),
+        stream_kind,
+        title: parsed
+            .title
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| "Untitled Stream".to_owned()),
+        uploader: parsed.uploader.or(parsed.channel),
+        duration_secs: parsed.duration,
+        thumbnail: parsed.thumbnail,
+        formats,
+    })
+}
+
+fn normalize_codec(codec: Option<String>) -> Option<String> {
+    codec.and_then(|c| {
+        let trimmed = c.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    })
+}
+
+/// Parses a single machine-readable progress line emitted by `yt-dlp --progress-template`.
+pub fn parse_ytdlp_progress_line(line: &str) -> Option<YtDlpProgress> {
+    let trimmed = line.trim();
+    let payload = trimmed.strip_prefix(PROGRESS_MARKER)?;
+    let mut parts = payload.split('|');
+
+    let downloaded = parse_optional_u64(parts.next()?)?;
+    let total = parse_optional_u64(parts.next()?);
+    let total_est = parse_optional_u64(parts.next()?);
+    let speed = parse_optional_f64(parts.next()?).unwrap_or(0.0);
+
+    Some(YtDlpProgress {
+        bytes_downloaded: downloaded,
+        total_bytes: total.or(total_est),
+        speed_bytes_per_sec: speed.max(0.0),
+    })
+}
+
+fn parse_optional_u64(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("na") || s.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    s.parse::<u64>()
+        .ok()
+        .or_else(|| s.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0).map(|v| v as u64))
+}
+
+fn parse_optional_f64(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("na") || s.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    s.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn is_cancelled(control_rx: &watch::Receiver<ControlSignal>) -> bool {
+    *control_rx.borrow() == ControlSignal::Cancel
+}
+
+async fn wait_cancelled(control_rx: &mut watch::Receiver<ControlSignal>) -> bool {
+    control_rx
+        .wait_for(|&sig| sig == ControlSignal::Cancel)
+        .await
+        .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_hls_dash_youtube_and_ignores_direct_files() {
+        assert_eq!(
+            detect_stream_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            Some(StreamKind::YouTube)
+        );
+        assert_eq!(
+            detect_stream_url("https://youtu.be/dQw4w9WgXcQ"),
+            Some(StreamKind::YouTube)
+        );
+        assert_eq!(
+            detect_stream_url("https://music.youtube.com/watch?v=abc123"),
+            Some(StreamKind::YouTube)
+        );
+        assert_eq!(
+            detect_stream_url("https://cdn.example.com/live/master.m3u8?token=xyz"),
+            Some(StreamKind::Hls)
+        );
+        assert_eq!(
+            detect_stream_url("https://cdn.example.com/vod/manifest.mpd"),
+            Some(StreamKind::Dash)
+        );
+        assert_eq!(
+            detect_stream_url("https://vimeo.com/123456789"),
+            Some(StreamKind::VideoSite)
+        );
+
+        // Direct binary downloads must remain None so they route to the Milestone 2 HTTP engine.
+        assert_eq!(
+            detect_stream_url("https://ash-speed.hetzner.com/100MB.bin"),
+            None
+        );
+        assert_eq!(
+            detect_stream_url("https://releases.ubuntu.com/24.04/ubuntu.iso"),
+            None
+        );
+        assert_eq!(
+            detect_stream_url("https://example.com/archive.zip"),
+            None
+        );
+    }
+
+    #[test]
+    fn parses_and_sorts_ytdlp_formats_cleanly() -> Result<(), Box<dyn std::error::Error>> {
+        let sample = r#"{
+            "title": "Sample 4K Video",
+            "uploader": "SpliceChannel",
+            "duration": 215.5,
+            "thumbnail": "https://i.ytimg.com/vi/test/maxresdefault.jpg",
+            "formats": [
+                {
+                    "format_id": "sb0",
+                    "ext": "mhtml",
+                    "vcodec": "none",
+                    "acodec": "none",
+                    "format_note": "storyboard"
+                },
+                {
+                    "format_id": "140",
+                    "ext": "m4a",
+                    "vcodec": "none",
+                    "acodec": "mp4a.40.2",
+                    "filesize": 3500000,
+                    "tbr": 129.5,
+                    "format_note": "medium"
+                },
+                {
+                    "format_id": "18",
+                    "ext": "mp4",
+                    "width": 640,
+                    "height": 360,
+                    "fps": 30.0,
+                    "vcodec": "avc1.42001E",
+                    "acodec": "mp4a.40.2",
+                    "filesize": 12000000,
+                    "tbr": 450.0,
+                    "format_note": "360p"
+                },
+                {
+                    "format_id": "137",
+                    "ext": "mp4",
+                    "width": 1920,
+                    "height": 1080,
+                    "fps": 60.0,
+                    "vcodec": "avc1.640028",
+                    "acodec": "none",
+                    "filesize_approx": 85000000,
+                    "tbr": 3200.0,
+                    "format_note": "1080p60"
+                }
+            ]
+        }"#;
+
+        let info = parse_ytdlp_info_json(sample, "https://youtu.be/test", StreamKind::YouTube)?;
+        assert_eq!(info.title, "Sample 4K Video");
+        assert_eq!(info.uploader.as_deref(), Some("SpliceChannel"));
+        assert_eq!(info.formats.len(), 3); // storyboard filtered out
+
+        // Sorted: 1080p video-only -> 360p muxed -> audio-only
+        assert_eq!(info.formats[0].format_id, "137");
+        assert!(info.formats[0].has_video);
+        assert!(!info.formats[0].has_audio);
+        assert!(info.formats[0].needs_audio_merge);
+        assert_eq!(info.formats[0].filesize_approx, Some(85_000_000));
+
+        assert_eq!(info.formats[1].format_id, "18");
+        assert!(info.formats[1].has_video && info.formats[1].has_audio);
+        assert!(!info.formats[1].needs_audio_merge);
+
+        assert_eq!(info.formats[2].format_id, "140");
+        assert!(!info.formats[2].has_video && info.formats[2].has_audio);
+        assert_eq!(info.formats[2].resolution, "Audio only");
+
+        Ok(())
+    }
+
+    #[test]
+    fn parses_ytdlp_progress_template_lines() {
+        let exact = parse_ytdlp_progress_line("SPLICEDM_PROGRESS|524288|1048576|NA|262144.5");
+        assert_eq!(
+            exact,
+            Some(YtDlpProgress {
+                bytes_downloaded: 524_288,
+                total_bytes: Some(1_048_576),
+                speed_bytes_per_sec: 262_144.5,
+            })
+        );
+
+        let estimated = parse_ytdlp_progress_line("SPLICEDM_PROGRESS|10000|NA|50000|NA");
+        assert_eq!(
+            estimated,
+            Some(YtDlpProgress {
+                bytes_downloaded: 10_000,
+                total_bytes: Some(50_000),
+                speed_bytes_per_sec: 0.0,
+            })
+        );
+
+        assert_eq!(
+            parse_ytdlp_progress_line("[download] Destination: video.mp4"),
+            None
+        );
+    }
+
+    #[test]
+    fn selects_lossless_merge_container() {
+        assert_eq!(choose_merge_container("mp4", "m4a"), "mp4");
+        assert_eq!(choose_merge_container("webm", "webm"), "mkv");
+        assert_eq!(choose_merge_container("mp4", "webm"), "mkv");
+        assert_eq!(choose_merge_container("webm", "m4a"), "mkv");
+    }
+}

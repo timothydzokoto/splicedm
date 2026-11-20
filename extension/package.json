@@ -1,0 +1,15 @@
+{
+  "name": "splicedm-extension",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit && esbuild src/background.ts src/popup.ts --bundle --outdir=dist --format=esm --target=chrome120",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.318",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}
