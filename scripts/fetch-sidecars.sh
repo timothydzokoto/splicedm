@@ -20,23 +20,40 @@ if [ ! -f "$YTDLP_DEST" ]; then
 fi
 
 if [ ! -f "$FFMPEG_DEST" ]; then
-  if command -v ffmpeg >/dev/null 2>&1; then
+  echo "Downloading static ffmpeg for $TRIPLE..."
+  case "$TRIPLE" in
+    aarch64-apple-darwin)
+      FFMPEG_URL="https://github.com/eugeneware/ffmpeg-static/releases/latest/download/ffmpeg-darwin-arm64"
+      ;;
+    x86_64-apple-darwin)
+      FFMPEG_URL="https://github.com/eugeneware/ffmpeg-static/releases/latest/download/ffmpeg-darwin-x64"
+      ;;
+    aarch64*linux*)
+      FFMPEG_URL="https://github.com/eugeneware/ffmpeg-static/releases/latest/download/ffmpeg-linux-arm64"
+      ;;
+    x86_64*linux*)
+      FFMPEG_URL="https://github.com/eugeneware/ffmpeg-static/releases/latest/download/ffmpeg-linux-x64"
+      ;;
+    *)
+      FFMPEG_URL=""
+      ;;
+  esac
+
+  if [ -n "$FFMPEG_URL" ]; then
+    curl -fsSL "$FFMPEG_URL" -o "$FFMPEG_DEST"
+    chmod +x "$FFMPEG_DEST"
+  elif command -v ffmpeg >/dev/null 2>&1; then
     cp "$(command -v ffmpeg)" "$FFMPEG_DEST"
     chmod +x "$FFMPEG_DEST"
     echo "Copied system ffmpeg to $FFMPEG_DEST"
-  elif [[ "$TRIPLE" == *linux* ]]; then
-    echo "Downloading static Linux ffmpeg (BtbN GPL)..."
-    TMP_DIR="$(mktemp -d)"
-    trap 'rm -rf "$TMP_DIR"' EXIT
-    curl -fsSL "https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-linux64-gpl.tar.xz" -o "$TMP_DIR/ffmpeg.tar.xz"
-    tar -xf "$TMP_DIR/ffmpeg.tar.xz" -C "$TMP_DIR"
-    FOUND="$(find "$TMP_DIR" -type f -name ffmpeg | head -n 1)"
-    cp "$FOUND" "$FFMPEG_DEST"
-    chmod +x "$FFMPEG_DEST"
   else
-    echo "Please install ffmpeg (e.g. 'brew install ffmpeg') or place a static ffmpeg binary at $FFMPEG_DEST" >&2
+    echo "No static ffmpeg URL configured for $TRIPLE and ffmpeg is not on PATH." >&2
     exit 1
   fi
+fi
+
+if command -v file >/dev/null 2>&1; then
+  file "$YTDLP_DEST" "$FFMPEG_DEST" || true
 fi
 
 echo "Sidecars ready in $BIN_DIR"
