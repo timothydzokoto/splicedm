@@ -21,6 +21,11 @@ export interface BridgeStatus {
   extensionConnected: boolean;
 }
 
+export interface EngineSettings {
+  speedLimitBps: number;
+  maxConcurrent: number;
+}
+
 export type FileCategory =
   | "video"
   | "audio"
@@ -97,6 +102,13 @@ export interface MediaInfo {
 
 export type DownloadEvent =
   | {
+      event: "queued";
+      data: {
+        downloadId: string;
+        url: string;
+      };
+    }
+  | {
       event: "started";
       data: {
         downloadId: string;
@@ -163,6 +175,14 @@ export type DownloadEvent =
     };
 
 export type MediaDownloadEvent =
+  | {
+      event: "queued";
+      data: {
+        downloadId: string;
+        url: string;
+        title: string;
+      };
+    }
   | {
       event: "started";
       data: {
@@ -242,7 +262,12 @@ export interface DownloadErrorPayload {
   message: string;
 }
 
-export type UiDownloadStatus = "connecting" | "recovering" | "merging" | PersistedStatus;
+export type UiDownloadStatus =
+  | "queued"
+  | "connecting"
+  | "recovering"
+  | "merging"
+  | PersistedStatus;
 
 export interface DownloadItemState {
   id: string;

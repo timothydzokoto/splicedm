@@ -4,6 +4,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Clock,
   Copy,
   ExternalLink,
   FolderOpen,
@@ -56,6 +57,7 @@ export function DownloadRow({
   const [copied, setCopied] = useState(false);
 
   const isActive =
+    item.status === "queued" ||
     item.status === "connecting" ||
     item.status === "downloading" ||
     item.status === "recovering" ||
@@ -146,6 +148,7 @@ export function DownloadRow({
                       : "1x"}
               </span>
               <span className={`status-pill status-${item.status}`}>
+                {item.status === "queued" && <Clock size={10} />}
                 {item.status === "recovering" && <RefreshCw size={10} className="spin" />}
                 {item.status}
               </span>
@@ -161,7 +164,9 @@ export function DownloadRow({
           >
             <div
               className={`dl-progress-fill fill-${item.status} ${
-                progressPercent === null && isActive ? "indeterminate" : ""
+                progressPercent === null && isActive && item.status !== "queued"
+                  ? "indeterminate"
+                  : ""
               }`}
               style={{
                 width:
@@ -169,26 +174,30 @@ export function DownloadRow({
                     ? `${progressPercent}%`
                     : item.status === "completed"
                       ? "100%"
-                      : "35%",
+                      : item.status === "queued"
+                        ? "0%"
+                        : "35%",
               }}
             />
           </div>
 
           <div className="dl-meta-line">
             <span className="dl-size-text">
-              {item.status === "merging"
-                ? "Merging streams losslessly with ffmpeg..."
-                : item.status === "recovering"
-                  ? "Refreshing expired CDN token via Chrome..."
-                  : `${formatBytes(item.bytesDownloaded)}${
-                      item.totalBytes !== null
-                        ? ` / ${formatBytes(item.totalBytes)}${
-                            progressPercent !== null
-                              ? ` (${progressPercent.toFixed(1)}%)`
-                              : ""
-                          }`
-                        : ""
-                    }`}
+              {item.status === "queued"
+                ? "Waiting in queue for an available download slot..."
+                : item.status === "merging"
+                  ? "Merging streams losslessly with ffmpeg..."
+                  : item.status === "recovering"
+                    ? "Refreshing expired CDN token via Chrome..."
+                    : `${formatBytes(item.bytesDownloaded)}${
+                        item.totalBytes !== null
+                          ? ` / ${formatBytes(item.totalBytes)}${
+                              progressPercent !== null
+                                ? ` (${progressPercent.toFixed(1)}%)`
+                                : ""
+                            }`
+                          : ""
+                      }`}
             </span>
 
             <span className="dl-speed-text">

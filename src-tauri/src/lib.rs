@@ -6,11 +6,13 @@ pub mod error;
 mod media;
 pub mod protocol;
 mod state;
+mod throttle;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tauri::ipc::Channel;
 use tauri::menu::{Menu, MenuItem};
@@ -29,13 +31,53 @@ use crate::error::DownloadError;
 use crate::media::{
     detect_stream_url as media_detect_stream_url,
     download_media_stream as engine_download_media_stream,
-    inspect_media_formats as engine_inspect_media_formats, MediaDownloadEvent,
-    MediaDownloadRequest, MediaDownloadResult, MediaInfo, StreamKind,
+    get_ytdlp_version as engine_get_ytdlp_version,
+    inspect_media_formats as engine_inspect_media_formats, update_ytdlp as engine_update_ytdlp,
+    MediaDownloadEvent, MediaDownloadRequest, MediaDownloadResult, MediaInfo, StreamKind,
 };
 use crate::protocol::{
     HostLaunchConfig, RequestHeaders, BRIDGE_CONFIG_FILENAME, HOST_CONFIG_FILENAME,
 };
 use crate::state::DownloadManagerState;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineSettings {
+    pub speed_limit_bps: u64,
+    pub max_concurrent: usize,
+}
+
+#[tauri::command]
+fn get_engine_settings(state: State<'_, DownloadManagerState>) -> EngineSettings {
+    EngineSettings {
+        speed_limit_bps: state.limiter().limit_bps(),
+        max_concurrent: state.concurrency().max_concurrent(),
+    }
+}
+
+#[tauri::command]
+async fn set_speed_limit(
+    state: State<'_, DownloadManagerState>,
+    bytes_per_sec: u64,
+) -> Result<(), DownloadError> {
+    state.limiter().set_limit_bps(bytes_per_sec).await;
+    Ok(())
+}
+
+#[tauri::command]
+fn set_max_concurrent_downloads(state: State<'_, DownloadManagerState>, max_concurrent: usize) {
+    state.concurrency().set_max_concurrent(max_concurrent);
+}
+
+#[tauri::command]
+async fn get_ytdlp_version(app: AppHandle) -> Result<String, DownloadError> {
+    engine_get_ytdlp_version(&app).await
+}
+
+#[tauri::command]
+async fn update_ytdlp(app: AppHandle) -> Result<String, DownloadError> {
+    engine_update_ytdlp(&app).await
+}
 
 #[tauri::command]
 fn open_file(path: String) -> Result<(), DownloadError> {
@@ -175,6 +217,7 @@ async fn download_media_stream(
     headers: Option<RequestHeaders>,
     is_audio_only: Option<bool>,
     organize_by_category: Option<bool>,
+    embed_subtitles: Option<bool>,
     on_event: Channel<MediaDownloadEvent>,
 ) -> Result<MediaDownloadResult, DownloadError> {
     let resolved_dir = match output_dir.map(|d| d.trim().to_owned()) {
@@ -190,7 +233,7 @@ async fn download_media_stream(
         _ => Uuid::new_v4().to_string(),
     };
 
-    let control_rx = state.register_download(id.clone()).await?;
+    let mut control_rx = state.register_download(id.clone()).await?;
 
     let (progress_tx, mut progress_rx) = mpsc::channel::<MediaDownloadEvent>(128);
     let forwarder = tokio::spawn(async move {
@@ -200,6 +243,40 @@ async fn download_media_stream(
             }
         }
     });
+
+    let concurrency = state.concurrency();
+    let permit = match concurrency.try_acquire().await {
+        Some(p) => p,
+        None => {
+            let queued_title = title
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| "Media stream".to_owned());
+            let _ = progress_tx
+                .send(MediaDownloadEvent::Queued {
+                    download_id: id.clone(),
+                    url: url.clone(),
+                    title: queued_title,
+                })
+                .await;
+            match concurrency.acquire_or_stop(&mut control_rx).await {
+                Ok(p) => p,
+                Err(err) => {
+                    if matches!(err, DownloadError::Cancelled) {
+                        let _ = progress_tx
+                            .send(MediaDownloadEvent::Cancelled {
+                                download_id: id.clone(),
+                            })
+                            .await;
+                    }
+                    drop(progress_tx);
+                    let _ = forwarder.await;
+                    state.unregister_download(&id).await;
+                    return Err(err);
+                }
+            }
+        }
+    };
 
     let result = engine_download_media_stream(
         &app,
@@ -216,12 +293,15 @@ async fn download_media_stream(
             headers: headers.unwrap_or_default(),
             is_audio_only: is_audio_only.unwrap_or(false),
             organize_by_category: organize_by_category.unwrap_or(true),
+            embed_subtitles: embed_subtitles.unwrap_or(false),
+            limit_bps: state.limiter().limit_bps(),
         },
         progress_tx,
         control_rx,
     )
     .await;
 
+    drop(permit);
     let _ = forwarder.await;
     state.unregister_download(&id).await;
 
@@ -264,7 +344,7 @@ async fn start_download(
         _ => Uuid::new_v4().to_string(),
     };
 
-    let control_rx = state.register_download(id.clone()).await?;
+    let mut control_rx = state.register_download(id.clone()).await?;
     let refresher: Arc<dyn CredentialRefresher> = bridge.broker();
 
     let (progress_tx, mut progress_rx) = mpsc::channel::<DownloadEvent>(128);
@@ -275,6 +355,35 @@ async fn start_download(
             }
         }
     });
+
+    let concurrency = state.concurrency();
+    let permit = match concurrency.try_acquire().await {
+        Some(p) => p,
+        None => {
+            let _ = progress_tx
+                .send(DownloadEvent::Queued {
+                    download_id: id.clone(),
+                    url: url.clone(),
+                })
+                .await;
+            match concurrency.acquire_or_stop(&mut control_rx).await {
+                Ok(p) => p,
+                Err(err) => {
+                    if matches!(err, DownloadError::Cancelled) {
+                        let _ = progress_tx
+                            .send(DownloadEvent::Cancelled {
+                                download_id: id.clone(),
+                            })
+                            .await;
+                    }
+                    drop(progress_tx);
+                    let _ = forwarder.await;
+                    state.unregister_download(&id).await;
+                    return Err(err);
+                }
+            }
+        }
+    };
 
     let result = download_file(
         state.client(),
@@ -292,9 +401,11 @@ async fn start_download(
         progress_tx,
         control_rx,
         Some(refresher),
+        state.limiter(),
     )
     .await;
 
+    drop(permit);
     let _ = forwarder.await;
     state.unregister_download(&id).await;
 
@@ -308,7 +419,7 @@ async fn resume_download(
     download_id: String,
     on_event: Channel<DownloadEvent>,
 ) -> Result<DownloadResult, DownloadError> {
-    let control_rx = state.register_download(download_id.clone()).await?;
+    let mut control_rx = state.register_download(download_id.clone()).await?;
     let refresher: Arc<dyn CredentialRefresher> = bridge.broker();
 
     let (progress_tx, mut progress_rx) = mpsc::channel::<DownloadEvent>(128);
@@ -320,6 +431,43 @@ async fn resume_download(
         }
     });
 
+    let concurrency = state.concurrency();
+    let permit = match concurrency.try_acquire().await {
+        Some(p) => p,
+        None => {
+            let queued_url = state
+                .db()
+                .get_download(download_id.clone())
+                .await
+                .ok()
+                .flatten()
+                .map(|r| r.url)
+                .unwrap_or_default();
+            let _ = progress_tx
+                .send(DownloadEvent::Queued {
+                    download_id: download_id.clone(),
+                    url: queued_url,
+                })
+                .await;
+            match concurrency.acquire_or_stop(&mut control_rx).await {
+                Ok(p) => p,
+                Err(err) => {
+                    if matches!(err, DownloadError::Cancelled) {
+                        let _ = progress_tx
+                            .send(DownloadEvent::Cancelled {
+                                download_id: download_id.clone(),
+                            })
+                            .await;
+                    }
+                    drop(progress_tx);
+                    let _ = forwarder.await;
+                    state.unregister_download(&download_id).await;
+                    return Err(err);
+                }
+            }
+        }
+    };
+
     let result = engine_resume_download(
         state.client(),
         state.db(),
@@ -327,9 +475,11 @@ async fn resume_download(
         progress_tx,
         control_rx,
         Some(refresher),
+        state.limiter(),
     )
     .await;
 
+    drop(permit);
     let _ = forwarder.await;
     state.unregister_download(&download_id).await;
 
@@ -504,6 +654,11 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_default_download_dir,
+            get_engine_settings,
+            set_speed_limit,
+            set_max_concurrent_downloads,
+            get_ytdlp_version,
+            update_ytdlp,
             open_file,
             reveal_in_folder,
             compute_file_sha256,

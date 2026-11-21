@@ -373,7 +373,7 @@ impl DownloadDb {
         .await
     }
 
-    /// Atomically persists segment byte offsets and aggregate download progress.
+    /// Atomically persists segment byte offsets, dynamic work-stealing splits, and aggregate progress.
     pub async fn save_checkpoint(
         &self,
         download_id: String,
@@ -382,24 +382,34 @@ impl DownloadDb {
     ) -> Result<(), DownloadError> {
         self.run_blocking(move |conn| {
             let now = now_epoch_ms();
+            let seg_count = i64::try_from(segments.len()).unwrap_or(1);
             let tx = conn.transaction()?;
             tx.execute(
-                "UPDATE downloads SET bytes_downloaded = ?1, updated_at = ?2 WHERE id = ?3",
-                params![u64_to_i64(bytes_downloaded)?, now, download_id],
+                "UPDATE downloads
+                 SET bytes_downloaded = ?1, segment_count = ?2, updated_at = ?3
+                 WHERE id = ?4",
+                params![u64_to_i64(bytes_downloaded)?, seg_count, now, download_id],
             )?;
 
             {
                 let mut stmt = tx.prepare_cached(
-                    "UPDATE segments
-                     SET downloaded_bytes = ?1, completed = ?2
-                     WHERE download_id = ?3 AND segment_index = ?4",
+                    "INSERT INTO segments (
+                        download_id, segment_index, start_byte, end_byte, downloaded_bytes, completed
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(download_id, segment_index) DO UPDATE SET
+                        start_byte = excluded.start_byte,
+                        end_byte = excluded.end_byte,
+                        downloaded_bytes = excluded.downloaded_bytes,
+                        completed = excluded.completed",
                 )?;
                 for seg in &segments {
                     stmt.execute(params![
-                        u64_to_i64(seg.downloaded_bytes)?,
-                        i64::from(seg.completed),
                         download_id,
                         i64::from(seg.segment_index),
+                        u64_to_i64(seg.start_byte)?,
+                        u64_to_i64(seg.end_byte)?,
+                        u64_to_i64(seg.downloaded_bytes)?,
+                        i64::from(seg.completed),
                     ])?;
                 }
             }
@@ -512,16 +522,23 @@ impl DownloadDb {
 
             if let Some(segs) = segments {
                 let mut stmt = tx.prepare_cached(
-                    "UPDATE segments
-                     SET downloaded_bytes = ?1, completed = ?2
-                     WHERE download_id = ?3 AND segment_index = ?4",
+                    "INSERT INTO segments (
+                        download_id, segment_index, start_byte, end_byte, downloaded_bytes, completed
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(download_id, segment_index) DO UPDATE SET
+                        start_byte = excluded.start_byte,
+                        end_byte = excluded.end_byte,
+                        downloaded_bytes = excluded.downloaded_bytes,
+                        completed = excluded.completed",
                 )?;
                 for seg in &segs {
                     stmt.execute(params![
-                        u64_to_i64(seg.downloaded_bytes)?,
-                        i64::from(seg.completed),
                         download_id,
                         i64::from(seg.segment_index),
+                        u64_to_i64(seg.start_byte)?,
+                        u64_to_i64(seg.end_byte)?,
+                        u64_to_i64(seg.downloaded_bytes)?,
+                        i64::from(seg.completed),
                     ])?;
                 }
             }

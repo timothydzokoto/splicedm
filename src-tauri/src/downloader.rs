@@ -1,9 +1,10 @@
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::future::Future;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
@@ -23,6 +24,7 @@ use crate::db::{now_epoch_ms, DownloadDb, DownloadKind, DownloadRecord, Persiste
 use crate::error::DownloadError;
 use crate::protocol::{RefreshedCredentials, RequestHeaders};
 use crate::state::ControlSignal;
+use crate::throttle::BandwidthLimiter;
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(300);
@@ -32,6 +34,8 @@ const MAX_CDN_RECOVERY_ATTEMPTS: u32 = 2;
 const MAX_SEGMENT_RETRIES: u32 = 4;
 const SEGMENT_RETRY_BASE_MS: u64 = 400;
 const SEGMENT_RETRY_MAX_MS: u64 = 4_000;
+const MIN_WORK_STEAL_BYTES: u64 = 256 * 1024;
+const MAX_TOTAL_SEGMENTS: usize = 32;
 
 /// Hook invoked by the Rust download engine when a multi-segment download fails with
 /// an expired-token / `403 Forbidden` / `401` / `410` error, requesting fresh browser
@@ -54,6 +58,11 @@ pub const MIN_BYTES_PER_SEGMENT: u64 = 64 * 1024; // 64 KiB minimum per segment
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase", tag = "event", content = "data")]
 pub enum DownloadEvent {
+    #[serde(rename_all = "camelCase")]
+    Queued {
+        download_id: String,
+        url: String,
+    },
     #[serde(rename_all = "camelCase")]
     Started {
         download_id: String,
@@ -143,6 +152,13 @@ struct ProbeMetadata {
     content_type: Option<String>,
 }
 
+/// Atomically coordinates a worker's live write cursor and mutable inclusive `end_byte`,
+/// enabling race-free dynamic segment splitting (IDM-style work stealing).
+struct SegmentBounds {
+    cursor: u64,
+    end_byte: u64,
+}
+
 enum WorkerMessage {
     ChunkWritten {
         segment_index: u32,
@@ -151,15 +167,19 @@ enum WorkerMessage {
     },
     Completed {
         segment_index: u32,
+        final_end_byte: u64,
     },
     Failed {
         error: DownloadError,
+    },
+    Exited {
+        segment_index: u32,
     },
 }
 
 /// Starts a new download: probes via `HEAD` for `Accept-Ranges` and `Content-Length`,
 /// persists metadata to SQLite, and executes either multi-segment parallel `Range`
-/// downloads or a single-stream fallback.
+/// downloads (with work stealing) or a single-stream fallback.
 pub async fn download_file(
     client: &reqwest::Client,
     db: &DownloadDb,
@@ -167,6 +187,7 @@ pub async fn download_file(
     progress_tx: mpsc::Sender<DownloadEvent>,
     mut control_rx: watch::Receiver<ControlSignal>,
     refresher: Option<Arc<dyn CredentialRefresher>>,
+    limiter: Arc<BandwidthLimiter>,
 ) -> Result<DownloadResult, DownloadError> {
     let parsed_url = validate_url(&request.url)?;
 
@@ -216,6 +237,7 @@ pub async fn download_file(
                     progress_tx,
                     control_rx,
                     refresher,
+                    limiter,
                 )
                 .await;
             }
@@ -229,6 +251,7 @@ pub async fn download_file(
             Some(meta),
             progress_tx,
             control_rx,
+            limiter,
         )
         .await;
     }
@@ -242,6 +265,7 @@ pub async fn download_file(
         None,
         progress_tx,
         control_rx,
+        limiter,
     )
     .await
 }
@@ -255,6 +279,7 @@ pub async fn resume_download(
     progress_tx: mpsc::Sender<DownloadEvent>,
     mut control_rx: watch::Receiver<ControlSignal>,
     refresher: Option<Arc<dyn CredentialRefresher>>,
+    limiter: Arc<BandwidthLimiter>,
 ) -> Result<DownloadResult, DownloadError> {
     let mut record = db
         .get_download(download_id.clone())
@@ -362,6 +387,7 @@ pub async fn resume_download(
         progress_tx,
         control_rx,
         refresher,
+        limiter,
     )
     .await
 }
@@ -378,6 +404,7 @@ async fn start_segmented_download(
     progress_tx: mpsc::Sender<DownloadEvent>,
     control_rx: watch::Receiver<ControlSignal>,
     refresher: Option<Arc<dyn CredentialRefresher>>,
+    limiter: Arc<BandwidthLimiter>,
 ) -> Result<DownloadResult, DownloadError> {
     let raw_filename = meta
         .content_disposition_filename
@@ -471,6 +498,7 @@ async fn start_segmented_download(
         progress_tx,
         control_rx,
         refresher,
+        limiter,
     )
     .await
 }
@@ -496,6 +524,7 @@ fn merge_refreshed_headers(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_segmented_transfer(
     client: &reqwest::Client,
     db: &DownloadDb,
@@ -504,6 +533,7 @@ async fn execute_segmented_transfer(
     progress_tx: mpsc::Sender<DownloadEvent>,
     mut control_rx: watch::Receiver<ControlSignal>,
     refresher: Option<Arc<dyn CredentialRefresher>>,
+    limiter: Arc<BandwidthLimiter>,
 ) -> Result<DownloadResult, DownloadError> {
     let started_at = Instant::now();
     let part_path = PathBuf::from(&record.part_path);
@@ -520,10 +550,25 @@ async fn execute_segmented_transfer(
         let (worker_stop_tx, worker_stop_rx) = watch::channel(ControlSignal::Running);
 
         let mut handles = Vec::new();
+        let mut active_bounds: HashMap<u32, Arc<StdMutex<SegmentBounds>>> = HashMap::new();
+        let mut active_workers: usize = 0;
+        let mut next_segment_index: u32 = segments
+            .iter()
+            .map(|s| s.segment_index.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+
         for seg in &segments {
             if seg.completed || seg.downloaded_bytes >= seg.total_bytes() {
                 continue;
             }
+
+            let bounds = Arc::new(StdMutex::new(SegmentBounds {
+                cursor: seg.next_offset(),
+                end_byte: seg.end_byte,
+            }));
+            active_bounds.insert(seg.segment_index, Arc::clone(&bounds));
+            active_workers += 1;
 
             let worker_client = client.clone();
             let worker_url = record.url.clone();
@@ -532,6 +577,7 @@ async fn execute_segmented_transfer(
             let seg_clone = seg.clone();
             let tx = worker_tx.clone();
             let stop_rx = worker_stop_rx.clone();
+            let worker_limiter = Arc::clone(&limiter);
 
             handles.push(tokio::spawn(async move {
                 run_segment_worker(
@@ -540,15 +586,14 @@ async fn execute_segmented_transfer(
                     worker_headers,
                     worker_part_path,
                     seg_clone,
+                    bounds,
                     tx,
                     stop_rx,
+                    worker_limiter,
                 )
                 .await;
             }));
         }
-
-        // Drop coordinator's copy so `worker_rx` closes automatically once all workers finish.
-        drop(worker_tx);
 
         let mut window_bytes: u64 = 0;
         let mut last_emit = Instant::now();
@@ -560,7 +605,7 @@ async fn execute_segmented_transfer(
             let _ = worker_stop_tx.send(sig);
         }
 
-        loop {
+        while active_workers > 0 {
             tokio::select! {
                 biased;
                 Some(sig) = wait_control_stop(&mut control_rx), if requested_stop.is_none() => {
@@ -615,13 +660,72 @@ async fn execute_segmented_transfer(
                                 last_checkpoint = Instant::now();
                             }
                         }
-                        Some(WorkerMessage::Completed { segment_index }) => {
+                        Some(WorkerMessage::Completed { segment_index, final_end_byte }) => {
+                            active_bounds.remove(&segment_index);
                             if let Some(seg) = segments.iter_mut().find(|s| s.segment_index == segment_index) {
+                                seg.end_byte = final_end_byte;
                                 seg.completed = true;
                                 seg.downloaded_bytes = seg.total_bytes();
                             }
-                            bytes_downloaded = segments.iter().map(|s| s.downloaded_bytes).sum();
 
+                            // Dynamic Work Stealing (IDM-style): when a fast worker completes early,
+                            // split the slowest remaining active segment in half to keep all slots busy.
+                            if requested_stop.is_none()
+                                && first_error.is_none()
+                                && segments.len() < MAX_TOTAL_SEGMENTS
+                            {
+                                if let Some((victim_idx, stolen_seg)) = try_steal_segment(
+                                    &active_bounds,
+                                    &mut segments,
+                                    next_segment_index,
+                                ) {
+                                    next_segment_index = next_segment_index.saturating_add(1);
+                                    record.segment_count = segments.len() as u32;
+                                    let _ = victim_idx;
+
+                                    let new_bounds = Arc::new(StdMutex::new(SegmentBounds {
+                                        cursor: stolen_seg.start_byte,
+                                        end_byte: stolen_seg.end_byte,
+                                    }));
+                                    active_bounds
+                                        .insert(stolen_seg.segment_index, Arc::clone(&new_bounds));
+                                    active_workers += 1;
+
+                                    let worker_client = client.clone();
+                                    let worker_url = record.url.clone();
+                                    let worker_headers = record.headers.clone();
+                                    let worker_part_path = part_path.clone();
+                                    let tx = worker_tx.clone();
+                                    let stop_rx = worker_stop_rx.clone();
+                                    let worker_limiter = Arc::clone(&limiter);
+
+                                    handles.push(tokio::spawn(async move {
+                                        run_segment_worker(
+                                            worker_client,
+                                            worker_url,
+                                            worker_headers,
+                                            worker_part_path,
+                                            stolen_seg,
+                                            new_bounds,
+                                            tx,
+                                            stop_rx,
+                                            worker_limiter,
+                                        )
+                                        .await;
+                                    }));
+                                }
+                            }
+
+                            bytes_downloaded = segments.iter().map(|s| s.downloaded_bytes).sum();
+                            let _ = progress_tx
+                                .send(DownloadEvent::Progress {
+                                    download_id: record.id.clone(),
+                                    bytes_downloaded,
+                                    total_bytes: Some(total_bytes),
+                                    speed_bytes_per_sec: smoothed_speed,
+                                    segments: segments.clone(),
+                                })
+                                .await;
                             let _ = db
                                 .save_checkpoint(
                                     record.id.clone(),
@@ -638,11 +742,17 @@ async fn execute_segmented_transfer(
                                 let _ = worker_stop_tx.send(ControlSignal::Pause);
                             }
                         }
+                        Some(WorkerMessage::Exited { segment_index }) => {
+                            active_bounds.remove(&segment_index);
+                            active_workers = active_workers.saturating_sub(1);
+                        }
                         None => break,
                     }
                 }
             }
         }
+
+        drop(worker_tx);
 
         // Wait for every worker task to exit and drop its OS file handle before renaming/deleting/retrying.
         for handle in handles {
@@ -951,55 +1061,156 @@ async fn sleep_or_stop(delay: Duration, stop_rx: &mut watch::Receiver<ControlSig
     }
 }
 
+/// Atomically steals the upper half of the active segment with the largest remaining byte
+/// range, updating both the victim's shared `SegmentBounds` and `segments` list with zero overlap.
+fn try_steal_segment(
+    active_bounds: &HashMap<u32, Arc<StdMutex<SegmentBounds>>>,
+    segments: &mut Vec<SegmentRecord>,
+    new_segment_index: u32,
+) -> Option<(u32, SegmentRecord)> {
+    let mut best_victim: Option<(u32, u64)> = None;
+
+    for (&seg_idx, bounds_arc) in active_bounds {
+        let Ok(b) = bounds_arc.lock() else {
+            continue;
+        };
+        if b.cursor > b.end_byte {
+            continue;
+        }
+        let remaining = b.end_byte - b.cursor + 1;
+        if remaining >= MIN_WORK_STEAL_BYTES {
+            if best_victim.is_none_or(|(_, best_rem)| remaining > best_rem) {
+                best_victim = Some((seg_idx, remaining));
+            }
+        }
+    }
+
+    let (victim_idx, _) = best_victim?;
+    let bounds_arc = active_bounds.get(&victim_idx)?;
+    let (new_victim_end, stolen_start, stolen_end) = {
+        let mut b = bounds_arc.lock().ok()?;
+        if b.cursor > b.end_byte {
+            return None;
+        }
+        let remaining = b.end_byte - b.cursor + 1;
+        if remaining < MIN_WORK_STEAL_BYTES {
+            return None;
+        }
+        let split_start = b.cursor + (remaining / 2);
+        let old_end = b.end_byte;
+        b.end_byte = split_start - 1;
+        (split_start - 1, split_start, old_end)
+    };
+
+    if let Some(victim_seg) = segments.iter_mut().find(|s| s.segment_index == victim_idx) {
+        victim_seg.end_byte = new_victim_end;
+    }
+
+    let stolen = SegmentRecord {
+        segment_index: new_segment_index,
+        start_byte: stolen_start,
+        end_byte: stolen_end,
+        downloaded_bytes: 0,
+        completed: false,
+    };
+    segments.push(stolen.clone());
+    Some((victim_idx, stolen))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_segment_worker(
     client: reqwest::Client,
     url: String,
     headers: RequestHeaders,
     part_path: PathBuf,
-    mut segment: SegmentRecord,
+    segment: SegmentRecord,
+    bounds: Arc<StdMutex<SegmentBounds>>,
     worker_tx: mpsc::Sender<WorkerMessage>,
     mut stop_rx: watch::Receiver<ControlSignal>,
+    limiter: Arc<BandwidthLimiter>,
 ) {
-    if current_stop_signal(&stop_rx).is_some() {
+    run_segment_worker_inner(
+        client,
+        url,
+        headers,
+        part_path,
+        segment.clone(),
+        bounds,
+        &worker_tx,
+        &mut stop_rx,
+        &limiter,
+    )
+    .await;
+
+    let _ = worker_tx
+        .send(WorkerMessage::Exited {
+            segment_index: segment.segment_index,
+        })
+        .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_segment_worker_inner(
+    client: reqwest::Client,
+    url: String,
+    headers: RequestHeaders,
+    part_path: PathBuf,
+    segment: SegmentRecord,
+    bounds: Arc<StdMutex<SegmentBounds>>,
+    worker_tx: &mpsc::Sender<WorkerMessage>,
+    stop_rx: &mut watch::Receiver<ControlSignal>,
+    limiter: &Arc<BandwidthLimiter>,
+) {
+    if current_stop_signal(stop_rx).is_some() {
         return;
     }
 
-    let expected_total = segment.total_bytes();
-    let mut downloaded = segment.downloaded_bytes;
-    if downloaded >= expected_total {
-        let _ = worker_tx
-            .send(WorkerMessage::Completed {
-                segment_index: segment.segment_index,
-            })
-            .await;
-        return;
-    }
-
-    let range_end = segment.end_byte;
     let mut attempt: u32 = 0;
 
     loop {
-        if current_stop_signal(&stop_rx).is_some() {
+        if current_stop_signal(stop_rx).is_some() {
             return;
         }
 
-        segment.downloaded_bytes = downloaded;
-        let range_start = segment.next_offset();
-        let range_header = format!("bytes={range_start}-{range_end}");
+        let bounds_snapshot = match bounds.lock() {
+            Ok(b) => Ok((b.cursor, b.end_byte)),
+            Err(_) => Err(()),
+        };
+        let (range_start, range_end) = match bounds_snapshot {
+            Ok((cursor, end_byte)) if cursor > end_byte => {
+                let _ = worker_tx
+                    .send(WorkerMessage::Completed {
+                        segment_index: segment.segment_index,
+                        final_end_byte: end_byte,
+                    })
+                    .await;
+                return;
+            }
+            Ok((cursor, end_byte)) => (cursor, end_byte),
+            Err(()) => {
+                let _ = worker_tx
+                    .send(WorkerMessage::Failed {
+                        error: DownloadError::TaskJoin("Segment bounds mutex poisoned".to_owned()),
+                    })
+                    .await;
+                return;
+            }
+        };
 
+        let range_header = format!("bytes={range_start}-{range_end}");
         let req = apply_request_headers(client.get(&url).header(RANGE, range_header), &headers);
         let send_fut = req.send();
         tokio::pin!(send_fut);
 
         let response = tokio::select! {
             biased;
-            Some(_) = wait_control_stop(&mut stop_rx) => return,
+            Some(_) = wait_control_stop(stop_rx) => return,
             res = &mut send_fut => match res {
                 Ok(resp) => resp,
                 Err(err) => {
                     if attempt < MAX_SEGMENT_RETRIES {
                         attempt += 1;
-                        if sleep_or_stop(segment_backoff_delay(attempt), &mut stop_rx).await {
+                        if sleep_or_stop(segment_backoff_delay(attempt), stop_rx).await {
                             return;
                         }
                         continue;
@@ -1018,7 +1229,7 @@ async fn run_segment_worker(
             let status = response.status().as_u16();
             if is_transient_http_status(status) && attempt < MAX_SEGMENT_RETRIES {
                 attempt += 1;
-                if sleep_or_stop(segment_backoff_delay(attempt), &mut stop_rx).await {
+                if sleep_or_stop(segment_backoff_delay(attempt), stop_rx).await {
                     return;
                 }
                 continue;
@@ -1059,7 +1270,7 @@ async fn run_segment_worker(
         loop {
             let next_chunk = tokio::select! {
                 biased;
-                Some(sig) = wait_control_stop(&mut stop_rx) => {
+                Some(sig) = wait_control_stop(stop_rx) => {
                     if sig == ControlSignal::Pause {
                         let _ = file.flush().await;
                     }
@@ -1071,46 +1282,100 @@ async fn run_segment_worker(
 
             match next_chunk {
                 Some(Ok(chunk)) => {
-                    let remaining = expected_total.saturating_sub(downloaded);
-                    if remaining == 0 {
-                        break;
-                    }
-
-                    let write_len = (chunk.len() as u64).min(remaining) as usize;
-                    let slice = &chunk[..write_len];
-
-                    if let Err(err) = file.write_all(slice).await {
+                    if !limiter.acquire(chunk.len(), stop_rx).await {
                         let _ = file.flush().await;
                         drop(file);
+                        return;
+                    }
+
+                    // Atomically claim bytes under `SegmentBounds` so dynamic work stealing
+                    // can never overlap our writes.
+                    let claim = match bounds.lock() {
+                        Ok(mut b) => {
+                            if b.cursor > b.end_byte {
+                                Ok((
+                                    0usize,
+                                    b.cursor.saturating_sub(segment.start_byte),
+                                    true,
+                                    b.end_byte,
+                                ))
+                            } else {
+                                let remaining = b.end_byte - b.cursor + 1;
+                                let take = (chunk.len() as u64).min(remaining) as usize;
+                                b.cursor = b.cursor.saturating_add(take as u64);
+                                let done = b.cursor > b.end_byte;
+                                Ok((
+                                    take,
+                                    b.cursor.saturating_sub(segment.start_byte),
+                                    done,
+                                    b.end_byte,
+                                ))
+                            }
+                        }
+                        Err(_) => Err(()),
+                    };
+                    let (write_len, downloaded_after, hit_end, final_end) = match claim {
+                        Ok(vals) => vals,
+                        Err(()) => {
+                            drop(file);
+                            let _ = worker_tx
+                                .send(WorkerMessage::Failed {
+                                    error: DownloadError::TaskJoin(
+                                        "Segment bounds mutex poisoned".to_owned(),
+                                    ),
+                                })
+                                .await;
+                            return;
+                        }
+                    };
+
+                    if write_len > 0 {
+                        if let Err(err) = file.write_all(&chunk[..write_len]).await {
+                            let _ = file.flush().await;
+                            drop(file);
+                            let _ = worker_tx
+                                .send(WorkerMessage::Failed {
+                                    error: DownloadError::Io(err),
+                                })
+                                .await;
+                            return;
+                        }
+
+                        attempt = 0;
+
+                        if worker_tx
+                            .send(WorkerMessage::ChunkWritten {
+                                segment_index: segment.segment_index,
+                                delta_bytes: write_len as u64,
+                                downloaded_bytes: downloaded_after,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            let _ = file.flush().await;
+                            drop(file);
+                            return;
+                        }
+                    }
+
+                    if hit_end {
+                        if let Err(err) = file.flush().await {
+                            drop(file);
+                            let _ = worker_tx
+                                .send(WorkerMessage::Failed {
+                                    error: DownloadError::Io(err),
+                                })
+                                .await;
+                            return;
+                        }
+                        drop(file);
                         let _ = worker_tx
-                            .send(WorkerMessage::Failed {
-                                error: DownloadError::Io(err),
+                            .send(WorkerMessage::Completed {
+                                segment_index: segment.segment_index,
+                                final_end_byte: final_end,
                             })
                             .await;
                         return;
-                    }
-
-                    let delta = write_len as u64;
-                    downloaded = downloaded.saturating_add(delta);
-                    // Making forward progress resets transient retry budget for this segment.
-                    attempt = 0;
-
-                    if worker_tx
-                        .send(WorkerMessage::ChunkWritten {
-                            segment_index: segment.segment_index,
-                            delta_bytes: delta,
-                            downloaded_bytes: downloaded,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        let _ = file.flush().await;
-                        drop(file);
-                        return;
-                    }
-
-                    if downloaded >= expected_total {
-                        break;
                     }
                 }
                 Some(Err(err)) => {
@@ -1132,21 +1397,32 @@ async fn run_segment_worker(
         }
         drop(file);
 
-        if downloaded >= expected_total {
+        // Check if work stealing shrank our segment right up to our current cursor!
+        let (done_now, current_downloaded, current_expected, final_end) = match bounds.lock() {
+            Ok(b) => (
+                b.cursor > b.end_byte,
+                b.cursor.saturating_sub(segment.start_byte),
+                b.end_byte.saturating_sub(segment.start_byte).saturating_add(1),
+                b.end_byte,
+            ),
+            Err(_) => return,
+        };
+
+        if done_now {
             let _ = worker_tx
                 .send(WorkerMessage::Completed {
                     segment_index: segment.segment_index,
+                    final_end_byte: final_end,
                 })
                 .await;
             return;
         }
 
-        // Transient mid-stream drop or premature EOF: retry from exact `downloaded` byte offset.
         let err = transient_stream_err.unwrap_or_else(|| {
             DownloadError::Io(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 format!(
-                    "Segment {} ended early ({downloaded}/{expected_total} bytes)",
+                    "Segment {} ended early ({current_downloaded}/{current_expected} bytes)",
                     segment.segment_index
                 ),
             ))
@@ -1154,7 +1430,7 @@ async fn run_segment_worker(
 
         if attempt < MAX_SEGMENT_RETRIES {
             attempt += 1;
-            if sleep_or_stop(segment_backoff_delay(attempt), &mut stop_rx).await {
+            if sleep_or_stop(segment_backoff_delay(attempt), stop_rx).await {
                 return;
             }
             continue;
@@ -1167,6 +1443,7 @@ async fn run_segment_worker(
 
 /// Fallback single-threaded streaming downloader for servers without `Accept-Ranges`
 /// or files below the multi-segment threshold.
+#[allow(clippy::too_many_arguments)]
 async fn start_single_stream_download(
     client: &reqwest::Client,
     db: &DownloadDb,
@@ -1175,6 +1452,7 @@ async fn start_single_stream_download(
     probe: Option<ProbeMetadata>,
     progress_tx: mpsc::Sender<DownloadEvent>,
     mut control_rx: watch::Receiver<ControlSignal>,
+    limiter: Arc<BandwidthLimiter>,
 ) -> Result<DownloadResult, DownloadError> {
     let target_url = probe
         .as_ref()
@@ -1294,6 +1572,7 @@ async fn start_single_stream_download(
         total_bytes,
         &progress_tx,
         &mut control_rx,
+        &limiter,
     )
     .await;
 
@@ -1398,6 +1677,7 @@ async fn stream_response_to_part_file(
     total_bytes: Option<u64>,
     progress_tx: &mpsc::Sender<DownloadEvent>,
     control_rx: &mut watch::Receiver<ControlSignal>,
+    limiter: &Arc<BandwidthLimiter>,
 ) -> Result<u64, DownloadError> {
     let mut file = File::create(part_path).await?;
     let mut stream = response.bytes_stream();
@@ -1426,6 +1706,10 @@ async fn stream_response_to_part_file(
 
         match next_chunk {
             Some(Ok(chunk)) => {
+                if !limiter.acquire(chunk.len(), control_rx).await {
+                    drop(file);
+                    return Err(DownloadError::Cancelled);
+                }
                 file.write_all(&chunk).await?;
                 let len = chunk.len() as u64;
                 bytes_downloaded = bytes_downloaded.saturating_add(len);
@@ -2091,6 +2375,7 @@ mod tests {
             tx,
             control_rx,
             None,
+            Arc::new(BandwidthLimiter::new(0)),
         )
         .await?;
 
@@ -2174,6 +2459,7 @@ mod tests {
             tx1,
             control_rx1,
             None,
+            Arc::new(BandwidthLimiter::new(0)),
         )
         .await;
 
@@ -2207,6 +2493,7 @@ mod tests {
             tx2,
             control_rx2,
             None,
+            Arc::new(BandwidthLimiter::new(0)),
         )
         .await?;
 
@@ -2260,6 +2547,7 @@ mod tests {
             tx,
             control_rx,
             None,
+            Arc::new(BandwidthLimiter::new(0)),
         )
         .await?;
 
@@ -2312,6 +2600,7 @@ mod tests {
             tx,
             control_rx,
             None,
+            Arc::new(BandwidthLimiter::new(0)),
         )
         .await;
 
@@ -2365,6 +2654,7 @@ mod tests {
             tx,
             control_rx,
             None,
+            Arc::new(BandwidthLimiter::new(0)),
         )
         .await;
 
@@ -2476,6 +2766,7 @@ mod tests {
             tx,
             control_rx,
             None,
+            Arc::new(BandwidthLimiter::new(0)),
         )
         .await?;
 
@@ -2650,6 +2941,7 @@ mod tests {
             tx,
             control_rx,
             Some(refresher.clone()),
+            Arc::new(BandwidthLimiter::new(0)),
         )
         .await?;
 
@@ -2715,6 +3007,7 @@ mod tests {
             tx,
             control_rx,
             None,
+            Arc::new(BandwidthLimiter::new(0)),
         )
         .await?;
 
@@ -2830,6 +3123,7 @@ mod tests {
             tx,
             control_rx,
             None,
+            Arc::new(BandwidthLimiter::new(0)),
         )
         .await?;
 
@@ -2839,6 +3133,135 @@ mod tests {
         assert_eq!(fs::read(&result.output_path).await?, payload);
         // 2 initial 503s + 1 partial EOF + successful retries -> at least 5 GET attempts total
         assert!(get_attempts.load(Ordering::SeqCst) >= 5);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn work_stealing_splits_slow_segment_and_preserves_exact_bytes(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // 768 KiB unique pattern -> 2 initial segments of 384 KiB each.
+        // Segment 0 (start == 0) finishes immediately; segment 1 (start == 393216) drips slowly,
+        // so segment 0's completion steals the upper half of segment 1 (> 256 KiB remaining).
+        let total_len = 768 * 1024;
+        let half_len = total_len / 2;
+        let payload: Vec<u8> = (0..total_len)
+            .map(|i| ((i * 53 + 29) % 251) as u8)
+            .collect();
+        let data = Arc::new(payload.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+
+        let server_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = Arc::clone(&data);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let method = req
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("GET");
+
+                    if method == "HEAD" {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                        let _ = socket.shutdown().await;
+                        return;
+                    }
+
+                    let range_bounds = req.lines().find_map(|line| {
+                        let rest = strip_prefix_ignore_ascii_case(line.trim(), "range:")?;
+                        let spec = strip_prefix_ignore_ascii_case(rest.trim(), "bytes=")?;
+                        let (s, e) = spec.split_once('-')?;
+                        Some((s.trim().parse::<usize>().ok()?, e.trim().parse::<usize>().ok()?))
+                    });
+
+                    if let Some((start, end)) = range_bounds {
+                        let end = end.min(data.len() - 1);
+                        let slice = &data[start..=end];
+                        let head = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nConnection: close\r\n\r\n",
+                            slice.len(),
+                            data.len()
+                        );
+                        if socket.write_all(head.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        if start == half_len {
+                            // Slow victim segment: drip 8 KiB every 20ms.
+                            for chunk in slice.chunks(8 * 1024) {
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                                if socket.write_all(chunk).await.is_err() {
+                                    break;
+                                }
+                            }
+                        } else {
+                            // Fast segment 0 and any stolen upper-half segments finish immediately.
+                            let _ = socket.write_all(slice).await;
+                        }
+                    }
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let temp_dir = tempfile::tempdir()?;
+        let db = DownloadDb::open_in_memory()?;
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let (tx, _rx) = mpsc::channel(64);
+        let (_control_tx, control_rx) = watch::channel(ControlSignal::Running);
+
+        let result = download_file(
+            &client,
+            &db,
+            DownloadRequest {
+                download_id: "work-steal-1".to_owned(),
+                url: format!("http://{addr}/steal.bin"),
+                output_dir: temp_dir.path().to_path_buf(),
+                max_segments: 2,
+                headers: RequestHeaders::default(),
+                suggested_filename: None,
+                tab_url: None,
+                organize_by_category: false,
+            },
+            tx,
+            control_rx,
+            None,
+            Arc::new(BandwidthLimiter::new(0)),
+        )
+        .await?;
+
+        server_handle.abort();
+
+        assert!(
+            result.segment_count > 2,
+            "expected dynamic work stealing to split slow segment, got {} segments",
+            result.segment_count
+        );
+        assert_eq!(result.bytes_downloaded, payload.len() as u64);
+        assert_eq!(fs::read(&result.output_path).await?, payload);
+
+        let persisted = db
+            .get_download("work-steal-1".to_owned())
+            .await?
+            .ok_or("persisted record missing")?;
+        assert_eq!(persisted.status, PersistedStatus::Completed);
+        assert_eq!(persisted.segments.len(), result.segment_count as usize);
+        assert!(persisted.segments.iter().all(|s| s.completed));
 
         Ok(())
     }

@@ -28,6 +28,9 @@ import "./App.css";
 const ORGANIZE_STORAGE_KEY = "splicedm.organizeByCategory";
 const SEGMENTS_STORAGE_KEY = "splicedm.segmentCount";
 const THEME_STORAGE_KEY = "splicedm.theme";
+const SPEED_LIMIT_STORAGE_KEY = "splicedm.speedLimitBps";
+const MAX_CONCURRENT_STORAGE_KEY = "splicedm.maxConcurrent";
+const EMBED_SUBTITLES_STORAGE_KEY = "splicedm.embedSubtitles";
 
 function extractErrorMessage(err: unknown): string {
   if (typeof err === "string") return err;
@@ -63,6 +66,7 @@ function recordToUiItem(rec: DownloadRecord): DownloadItemState {
 
 function isItemActive(item: DownloadItemState): boolean {
   return (
+    item.status === "queued" ||
     item.status === "connecting" ||
     item.status === "downloading" ||
     item.status === "recovering" ||
@@ -94,6 +98,29 @@ export default function App() {
       return localStorage.getItem(THEME_STORAGE_KEY) === "light" ? "light" : "dark";
     } catch {
       return "dark";
+    }
+  });
+  const [speedLimitBps, setSpeedLimitBps] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem(SPEED_LIMIT_STORAGE_KEY));
+      return Number.isFinite(saved) && saved >= 0 ? Math.round(saved) : 0;
+    } catch {
+      return 0;
+    }
+  });
+  const [maxConcurrent, setMaxConcurrent] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem(MAX_CONCURRENT_STORAGE_KEY));
+      return Number.isFinite(saved) && saved >= 1 && saved <= 8 ? Math.round(saved) : 3;
+    } catch {
+      return 3;
+    }
+  });
+  const [embedSubtitles, setEmbedSubtitles] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(EMBED_SUBTITLES_STORAGE_KEY) === "true";
+    } catch {
+      return false;
     }
   });
 
@@ -147,6 +174,37 @@ export default function App() {
     }
   }
 
+  function handleSpeedLimitChange(nextBps: number) {
+    const clamped = Math.max(0, Math.round(nextBps));
+    setSpeedLimitBps(clamped);
+    try {
+      localStorage.setItem(SPEED_LIMIT_STORAGE_KEY, String(clamped));
+    } catch {
+      // Ignore storage errors.
+    }
+    void invoke("set_speed_limit", { bytesPerSec: clamped }).catch(() => {});
+  }
+
+  function handleMaxConcurrentChange(nextMax: number) {
+    const clamped = Math.min(8, Math.max(1, Math.round(nextMax)));
+    setMaxConcurrent(clamped);
+    try {
+      localStorage.setItem(MAX_CONCURRENT_STORAGE_KEY, String(clamped));
+    } catch {
+      // Ignore storage errors.
+    }
+    void invoke("set_max_concurrent_downloads", { maxConcurrent: clamped }).catch(() => {});
+  }
+
+  function handleToggleEmbedSubtitles(checked: boolean) {
+    setEmbedSubtitles(checked);
+    try {
+      localStorage.setItem(EMBED_SUBTITLES_STORAGE_KEY, String(checked));
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
   const upsertDownload = useCallback(
     (id: string, updater: (prev: DownloadItemState | undefined) => DownloadItemState) => {
       setDownloads((prev) => {
@@ -167,6 +225,29 @@ export default function App() {
       const channel = new Channel<DownloadEvent>();
       channel.onmessage = (message) => {
         switch (message.event) {
+          case "queued":
+            upsertDownload(downloadId, (prev) => ({
+              ...(prev ?? {
+                id: downloadId,
+                kind: "http",
+                category: "other",
+                url: message.data.url,
+                fileName: "Queued download",
+                outputPath: null,
+                totalBytes: null,
+                bytesDownloaded: 0,
+                elapsedMs: null,
+                supportsRanges: false,
+                segmentCount: segmentCountRef.current,
+                segments: [],
+                stageLabel: null,
+                errorMessage: null,
+              }),
+              speedBps: 0,
+              status: "queued",
+              errorMessage: null,
+            }));
+            break;
           case "started":
             upsertDownload(downloadId, (prev) => ({
               id: downloadId,
@@ -205,6 +286,10 @@ export default function App() {
               bytesDownloaded: message.data.bytesDownloaded,
               totalBytes: message.data.totalBytes,
               speedBps: message.data.speedBytesPerSec,
+              segmentCount:
+                message.data.segments.length > 0
+                  ? message.data.segments.length
+                  : (prev?.segmentCount ?? 1),
               segments: message.data.segments,
               status: "downloading",
               errorMessage: null,
@@ -321,6 +406,30 @@ export default function App() {
       const channel = new Channel<MediaDownloadEvent>();
       channel.onmessage = (message) => {
         switch (message.event) {
+          case "queued":
+            upsertDownload(downloadId, (prev) => ({
+              ...(prev ?? {
+                id: downloadId,
+                kind: "media",
+                category: "video",
+                url: message.data.url,
+                fileName: message.data.title,
+                outputPath: null,
+                totalBytes: null,
+                bytesDownloaded: 0,
+                elapsedMs: null,
+                supportsRanges: false,
+                segmentCount: 1,
+                segments: [],
+                stageLabel: "yt-dlp",
+                errorMessage: null,
+              }),
+              speedBps: 0,
+              stageLabel: "Queued",
+              status: "queued",
+              errorMessage: null,
+            }));
+            break;
           case "started":
             upsertDownload(downloadId, (prev) => ({
               id: downloadId,
@@ -538,6 +647,11 @@ export default function App() {
     invoke<BridgeStatus>("get_bridge_status")
       .then((status) => setBridgeStatus(status))
       .catch(() => {});
+
+    // Sync persisted Tier 2 engine limits to the Rust backend on startup.
+    void invoke("set_speed_limit", { bytesPerSec: speedLimitBps }).catch(() => {});
+    void invoke("set_max_concurrent_downloads", { maxConcurrent }).catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -664,6 +778,7 @@ export default function App() {
         headers: targetHeaders,
         isAudioOnly,
         organizeByCategory,
+        embedSubtitles: !isAudioOnly && embedSubtitles,
         onEvent,
       });
 
@@ -954,6 +1069,7 @@ export default function App() {
         completedCount={stats.completedCount}
         categoryCounts={stats.categoryCounts}
         aggregateSpeedBps={stats.aggregateSpeedBps}
+        speedLimitBps={speedLimitBps}
         bridgeStatus={bridgeStatus}
       />
 
@@ -999,7 +1115,8 @@ export default function App() {
 
             <div className="section-meta">
               <span className="section-hint" title={outputDir}>
-                {organizeByCategory ? "Auto-sorted" : "Flat folder"} · {segmentCount}x
+                {organizeByCategory ? "Auto-sorted" : "Flat folder"} · {segmentCount}x · max{" "}
+                {maxConcurrent} active
               </span>
               {stats.finishedCount > 0 && (
                 <button
@@ -1071,6 +1188,8 @@ export default function App() {
           headers={mediaHeaders}
           selectedFormatId={selectedFormatId}
           onSelectFormat={setSelectedFormatId}
+          embedSubtitles={embedSubtitles}
+          onToggleEmbedSubtitles={handleToggleEmbedSubtitles}
           onConfirm={() => void handleStartMediaDownload()}
           onClose={() => {
             setMediaInfo(null);
@@ -1086,6 +1205,10 @@ export default function App() {
           onOutputDirChange={setOutputDir}
           segmentCount={segmentCount}
           onSegmentCountChange={handleSegmentCountChange}
+          speedLimitBps={speedLimitBps}
+          onSpeedLimitChange={handleSpeedLimitChange}
+          maxConcurrent={maxConcurrent}
+          onMaxConcurrentChange={handleMaxConcurrentChange}
           organizeByCategory={organizeByCategory}
           onToggleOrganize={handleToggleOrganize}
           theme={theme}

@@ -2,6 +2,7 @@ import {
   Activity,
   ArrowDownToLine,
   CheckCircle2,
+  Gauge,
   Globe,
   Layers,
   PauseCircle,
@@ -23,6 +24,7 @@ interface SidebarProps {
   completedCount: number;
   categoryCounts: Record<FileCategory, number>;
   aggregateSpeedBps: number;
+  speedLimitBps: number;
   bridgeStatus: BridgeStatus | null;
 }
 
@@ -35,6 +37,7 @@ export function Sidebar({
   completedCount,
   categoryCounts,
   aggregateSpeedBps,
+  speedLimitBps,
   bridgeStatus,
 }: SidebarProps) {
   return (
@@ -45,7 +48,7 @@ export function Sidebar({
         </div>
         <div className="brand-text">
           <span className="brand-name">SpliceDM</span>
-          <span className="brand-version">v0.1</span>
+          <span className="brand-version">v0.3</span>
         </div>
       </div>
 
@@ -123,7 +126,15 @@ export function Sidebar({
 
       <div className="sidebar-footer">
         <div className="speed-card">
-          <span className="speed-card-label">Total Speed</span>
+          <div className="speed-card-top">
+            <span className="speed-card-label">Total Speed</span>
+            {speedLimitBps > 0 && (
+              <span className="speed-cap-badge" title="Active global speed limit">
+                <Gauge size={10} />
+                {formatSpeed(speedLimitBps)}
+              </span>
+            )}
+          </div>
           <span className="speed-card-value">
             {aggregateSpeedBps > 0 ? formatSpeed(aggregateSpeedBps) : "Idle"}
           </span>

@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Check, Cookie, Download, Film, Music, Sparkles, X } from "lucide-react";
+import { Check, Cookie, Download, Film, Music, Sparkles, Subtitles, X } from "lucide-react";
 import type { MediaFormat, MediaInfo, RequestHeaders, StreamKind } from "../types/download";
 import { formatBytes, formatDurationSecs } from "../utils/format";
 
@@ -21,6 +21,8 @@ interface MediaFormatModalProps {
   headers: RequestHeaders | null;
   selectedFormatId: string;
   onSelectFormat: (formatId: string) => void;
+  embedSubtitles: boolean;
+  onToggleEmbedSubtitles: (checked: boolean) => void;
   onConfirm: () => void;
   onClose: () => void;
 }
@@ -30,6 +32,8 @@ export function MediaFormatModal({
   headers,
   selectedFormatId,
   onSelectFormat,
+  embedSubtitles,
+  onToggleEmbedSubtitles,
   onConfirm,
   onClose,
 }: MediaFormatModalProps) {
@@ -184,6 +188,26 @@ export function MediaFormatModal({
             })
           )}
         </div>
+
+        {tab === "video" && (
+          <label className="sub-toggle-row">
+            <div className="sub-toggle-info">
+              <Subtitles size={15} />
+              <div>
+                <div className="setting-label">Embed English subtitles</div>
+                <div className="setting-hint">
+                  Downloads English captions (manual or auto-generated) and embeds via ffmpeg
+                </div>
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              className="toggle-input"
+              checked={embedSubtitles}
+              onChange={(e) => onToggleEmbedSubtitles(e.target.checked)}
+            />
+          </label>
+        )}
 
         <div className="modal-footer">
           <button type="button" className="btn-ghost" onClick={onClose}>
