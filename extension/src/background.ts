@@ -12,9 +12,11 @@ const NATIVE_HOST_NAME = "com.splicedm.host";
 const STORAGE_INTERCEPT_KEY = "interceptEnabled";
 const RECONNECT_ALARM = "splicedm-reconnect";
 const MAX_STREAMS_PER_TAB = 25;
+const MAX_DOWNLOAD_AGE_MS = 30_000;
 
 // Ephemeral cache of outgoing request headers keyed by Chrome webRequest `requestId`.
 const pendingRequestHeaders = new Map<string, RequestHeaders>();
+const handledDownloadIds = new Set<number>();
 
 // Persistent bidirectional Native Messaging port for Milestone 5 CDN Auto-Recovery.
 let recoveryPort: chrome.runtime.Port | null = null;
@@ -227,11 +229,33 @@ async function updateTabBadge(tabId: number, count: number): Promise<void> {
 }
 
 // 1. Intercept browser file downloads and hand off URL + cookies + User-Agent to SpliceDM.
+// NOTE: Chrome replays `downloads.onCreated` at browser startup for every historical
+// entry in the Downloads database. We strictly filter for brand-new, active transfers.
 chrome.downloads.onCreated.addListener((item) => {
   void handleCreatedDownload(item);
 });
 
+function isFreshActiveDownload(item: chrome.downloads.DownloadItem): boolean {
+  if (item.state !== "in_progress") return false;
+  if (item.endTime || item.paused) return false;
+  if (item.byExtensionId === chrome.runtime.id) return false;
+  if (handledDownloadIds.has(item.id)) return false;
+
+  if (item.startTime) {
+    const startedMs = Date.parse(item.startTime);
+    if (Number.isFinite(startedMs) && Date.now() - startedMs > MAX_DOWNLOAD_AGE_MS) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 async function handleCreatedDownload(item: chrome.downloads.DownloadItem): Promise<void> {
+  if (!isFreshActiveDownload(item)) {
+    return;
+  }
+
   const targetUrl = item.finalUrl || item.url;
   if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) {
     return;
@@ -239,6 +263,12 @@ async function handleCreatedDownload(item: chrome.downloads.DownloadItem): Promi
 
   if (!(await isInterceptEnabled())) {
     return;
+  }
+
+  handledDownloadIds.add(item.id);
+  if (handledDownloadIds.size > 500) {
+    const firstId = handledDownloadIds.values().next().value;
+    if (firstId !== undefined) handledDownloadIds.delete(firstId);
   }
 
   // Ensure the reverse recovery channel is live for this download too.

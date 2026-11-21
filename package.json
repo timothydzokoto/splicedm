@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "@tauri-apps/api": "^2.5.0",
+    "@tauri-apps/plugin-dialog": "^2.8.4",
     "lucide-react": "^1.75.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"

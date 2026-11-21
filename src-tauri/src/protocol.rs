@@ -8,6 +8,7 @@ use crate::error::DownloadError;
 /// Chrome/Firefox Native Messaging spec limits host -> browser messages to 1 MiB.
 pub const MAX_NATIVE_MESSAGE_BYTES: usize = 1024 * 1024;
 pub const BRIDGE_CONFIG_FILENAME: &str = "bridge.json";
+pub const HOST_CONFIG_FILENAME: &str = "host.json";
 pub const NATIVE_HOST_NAME: &str = "com.splicedm.host";
 
 /// Optional browser HTTP context attached to a download or media inspection request.
@@ -157,14 +158,22 @@ pub struct BridgeConfig {
     pub pid: u32,
 }
 
+/// Persistent launch config written by SpliceDM so `splicedm-host` can auto-launch
+/// the desktop app when a browser download is intercepted while SpliceDM is closed.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HostLaunchConfig {
+    pub exe_path: String,
+}
+
 /// Resolves the cross-platform SpliceDM app data directory where `bridge.json` lives.
 /// Matches Tauri's `app.path().app_data_dir()` for identifier `com.splicedm.app`.
-pub fn default_bridge_config_path() -> Option<PathBuf> {
+pub fn default_app_data_dir() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
         std::env::var_os("APPDATA")
             .map(PathBuf::from)
-            .map(|dir| dir.join("com.splicedm.app").join(BRIDGE_CONFIG_FILENAME))
+            .map(|dir| dir.join("com.splicedm.app"))
     }
     #[cfg(target_os = "macos")]
     {
@@ -174,7 +183,6 @@ pub fn default_bridge_config_path() -> Option<PathBuf> {
                 home.join("Library")
                     .join("Application Support")
                     .join("com.splicedm.app")
-                    .join(BRIDGE_CONFIG_FILENAME)
             })
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
@@ -186,11 +194,24 @@ pub fn default_bridge_config_path() -> Option<PathBuf> {
                     .map(PathBuf::from)
                     .map(|h| h.join(".local").join("share"))
             })?;
-        Some(base.join("com.splicedm.app").join(BRIDGE_CONFIG_FILENAME))
+        Some(base.join("com.splicedm.app"))
     }
 }
 
+pub fn default_bridge_config_path() -> Option<PathBuf> {
+    default_app_data_dir().map(|dir| dir.join(BRIDGE_CONFIG_FILENAME))
+}
+
+pub fn default_host_config_path() -> Option<PathBuf> {
+    default_app_data_dir().map(|dir| dir.join(HOST_CONFIG_FILENAME))
+}
+
 pub fn load_bridge_config(path: &Path) -> Result<BridgeConfig, DownloadError> {
+    let raw = std::fs::read_to_string(path)?;
+    serde_json::from_str(&raw).map_err(|err| DownloadError::Bridge(err.to_string()))
+}
+
+pub fn load_host_config(path: &Path) -> Result<HostLaunchConfig, DownloadError> {
     let raw = std::fs::read_to_string(path)?;
     serde_json::from_str(&raw).map_err(|err| DownloadError::Bridge(err.to_string()))
 }

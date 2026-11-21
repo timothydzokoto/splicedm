@@ -19,7 +19,7 @@ use tokio::sync::{mpsc, watch};
 use url::Url;
 
 use crate::categories::{classify_file, resolve_target_dir, FileCategory};
-use crate::db::{now_epoch_ms, DownloadDb, DownloadRecord, PersistedStatus, SegmentRecord};
+use crate::db::{now_epoch_ms, DownloadDb, DownloadKind, DownloadRecord, PersistedStatus, SegmentRecord};
 use crate::error::DownloadError;
 use crate::protocol::{RefreshedCredentials, RequestHeaders};
 use crate::state::ControlSignal;
@@ -29,6 +29,9 @@ const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(300);
 const SPEED_EMA_ALPHA: f64 = 0.35;
 const FALLBACK_FILENAME: &str = "download.bin";
 const MAX_CDN_RECOVERY_ATTEMPTS: u32 = 2;
+const MAX_SEGMENT_RETRIES: u32 = 4;
+const SEGMENT_RETRY_BASE_MS: u64 = 400;
+const SEGMENT_RETRY_MAX_MS: u64 = 4_000;
 
 /// Hook invoked by the Rust download engine when a multi-segment download fails with
 /// an expired-token / `403 Forbidden` / `401` / `410` error, requesting fresh browser
@@ -432,6 +435,7 @@ async fn start_segmented_download(
         headers: request.headers.sanitized(),
         tab_url: request.tab_url,
         category,
+        kind: DownloadKind::Http,
         status: PersistedStatus::Downloading,
         error_message: None,
         created_at: now,
@@ -925,12 +929,34 @@ async fn execute_segmented_transfer(
     }
 }
 
+fn is_transient_http_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
+}
+
+fn segment_backoff_delay(attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(4);
+    let ms = SEGMENT_RETRY_BASE_MS
+        .saturating_mul(1u64 << shift)
+        .min(SEGMENT_RETRY_MAX_MS);
+    Duration::from_millis(ms)
+}
+
+async fn sleep_or_stop(delay: Duration, stop_rx: &mut watch::Receiver<ControlSignal>) -> bool {
+    let timer = tokio::time::sleep(delay);
+    tokio::pin!(timer);
+    tokio::select! {
+        biased;
+        Some(_) = wait_control_stop(stop_rx) => true,
+        () = &mut timer => false,
+    }
+}
+
 async fn run_segment_worker(
     client: reqwest::Client,
     url: String,
     headers: RequestHeaders,
     part_path: PathBuf,
-    segment: SegmentRecord,
+    mut segment: SegmentRecord,
     worker_tx: mpsc::Sender<WorkerMessage>,
     mut stop_rx: watch::Receiver<ControlSignal>,
 ) {
@@ -949,44 +975,76 @@ async fn run_segment_worker(
         return;
     }
 
-    let range_start = segment.next_offset();
     let range_end = segment.end_byte;
-    let range_header = format!("bytes={range_start}-{range_end}");
+    let mut attempt: u32 = 0;
 
-    let req = apply_request_headers(client.get(&url).header(RANGE, range_header), &headers);
-    let send_fut = req.send();
-    tokio::pin!(send_fut);
+    loop {
+        if current_stop_signal(&stop_rx).is_some() {
+            return;
+        }
 
-    let response = tokio::select! {
-        biased;
-        Some(_) = wait_control_stop(&mut stop_rx) => return,
-        res = &mut send_fut => match res {
-            Ok(resp) => resp,
+        segment.downloaded_bytes = downloaded;
+        let range_start = segment.next_offset();
+        let range_header = format!("bytes={range_start}-{range_end}");
+
+        let req = apply_request_headers(client.get(&url).header(RANGE, range_header), &headers);
+        let send_fut = req.send();
+        tokio::pin!(send_fut);
+
+        let response = tokio::select! {
+            biased;
+            Some(_) = wait_control_stop(&mut stop_rx) => return,
+            res = &mut send_fut => match res {
+                Ok(resp) => resp,
+                Err(err) => {
+                    if attempt < MAX_SEGMENT_RETRIES {
+                        attempt += 1;
+                        if sleep_or_stop(segment_backoff_delay(attempt), &mut stop_rx).await {
+                            return;
+                        }
+                        continue;
+                    }
+                    let _ = worker_tx
+                        .send(WorkerMessage::Failed {
+                            error: DownloadError::Http(err),
+                        })
+                        .await;
+                    return;
+                }
+            }
+        };
+
+        if response.status() != StatusCode::PARTIAL_CONTENT {
+            let status = response.status().as_u16();
+            if is_transient_http_status(status) && attempt < MAX_SEGMENT_RETRIES {
+                attempt += 1;
+                if sleep_or_stop(segment_backoff_delay(attempt), &mut stop_rx).await {
+                    return;
+                }
+                continue;
+            }
+            let error = if response.status().is_success() {
+                DownloadError::RangeNotHonored { status }
+            } else {
+                DownloadError::HttpStatus { status }
+            };
+            let _ = worker_tx.send(WorkerMessage::Failed { error }).await;
+            return;
+        }
+
+        let mut file = match OpenOptions::new().write(true).open(&part_path).await {
+            Ok(f) => f,
             Err(err) => {
                 let _ = worker_tx
                     .send(WorkerMessage::Failed {
-                        error: DownloadError::Http(err),
+                        error: DownloadError::Io(err),
                     })
                     .await;
                 return;
             }
-        }
-    };
-
-    if response.status() != StatusCode::PARTIAL_CONTENT {
-        let status = response.status().as_u16();
-        let error = if response.status().is_success() {
-            DownloadError::RangeNotHonored { status }
-        } else {
-            DownloadError::HttpStatus { status }
         };
-        let _ = worker_tx.send(WorkerMessage::Failed { error }).await;
-        return;
-    }
 
-    let mut file = match OpenOptions::new().write(true).open(&part_path).await {
-        Ok(f) => f,
-        Err(err) => {
+        if let Err(err) = file.seek(SeekFrom::Start(range_start)).await {
             let _ = worker_tx
                 .send(WorkerMessage::Failed {
                     error: DownloadError::Io(err),
@@ -994,119 +1052,117 @@ async fn run_segment_worker(
                 .await;
             return;
         }
-    };
 
-    if let Err(err) = file.seek(SeekFrom::Start(range_start)).await {
-        let _ = worker_tx
-            .send(WorkerMessage::Failed {
-                error: DownloadError::Io(err),
-            })
-            .await;
-        return;
-    }
+        let mut stream = response.bytes_stream();
+        let mut transient_stream_err: Option<DownloadError> = None;
 
-    let mut stream = response.bytes_stream();
-
-    loop {
-        let next_chunk = tokio::select! {
-            biased;
-            Some(sig) = wait_control_stop(&mut stop_rx) => {
-                if sig == ControlSignal::Pause {
-                    let _ = file.flush().await;
-                }
-                drop(file);
-                return;
-            }
-            item = stream.next() => item,
-        };
-
-        match next_chunk {
-            Some(Ok(chunk)) => {
-                let remaining = expected_total.saturating_sub(downloaded);
-                if remaining == 0 {
-                    break;
-                }
-
-                let write_len = (chunk.len() as u64).min(remaining) as usize;
-                let slice = &chunk[..write_len];
-
-                if let Err(err) = file.write_all(slice).await {
-                    let _ = file.flush().await;
+        loop {
+            let next_chunk = tokio::select! {
+                biased;
+                Some(sig) = wait_control_stop(&mut stop_rx) => {
+                    if sig == ControlSignal::Pause {
+                        let _ = file.flush().await;
+                    }
                     drop(file);
-                    let _ = worker_tx
-                        .send(WorkerMessage::Failed {
-                            error: DownloadError::Io(err),
+                    return;
+                }
+                item = stream.next() => item,
+            };
+
+            match next_chunk {
+                Some(Ok(chunk)) => {
+                    let remaining = expected_total.saturating_sub(downloaded);
+                    if remaining == 0 {
+                        break;
+                    }
+
+                    let write_len = (chunk.len() as u64).min(remaining) as usize;
+                    let slice = &chunk[..write_len];
+
+                    if let Err(err) = file.write_all(slice).await {
+                        let _ = file.flush().await;
+                        drop(file);
+                        let _ = worker_tx
+                            .send(WorkerMessage::Failed {
+                                error: DownloadError::Io(err),
+                            })
+                            .await;
+                        return;
+                    }
+
+                    let delta = write_len as u64;
+                    downloaded = downloaded.saturating_add(delta);
+                    // Making forward progress resets transient retry budget for this segment.
+                    attempt = 0;
+
+                    if worker_tx
+                        .send(WorkerMessage::ChunkWritten {
+                            segment_index: segment.segment_index,
+                            delta_bytes: delta,
+                            downloaded_bytes: downloaded,
                         })
-                        .await;
-                    return;
+                        .await
+                        .is_err()
+                    {
+                        let _ = file.flush().await;
+                        drop(file);
+                        return;
+                    }
+
+                    if downloaded >= expected_total {
+                        break;
+                    }
                 }
-
-                let delta = write_len as u64;
-                downloaded = downloaded.saturating_add(delta);
-
-                if worker_tx
-                    .send(WorkerMessage::ChunkWritten {
-                        segment_index: segment.segment_index,
-                        delta_bytes: delta,
-                        downloaded_bytes: downloaded,
-                    })
-                    .await
-                    .is_err()
-                {
-                    let _ = file.flush().await;
-                    drop(file);
-                    return;
-                }
-
-                if downloaded >= expected_total {
+                Some(Err(err)) => {
+                    transient_stream_err = Some(DownloadError::Http(err));
                     break;
                 }
+                None => break,
             }
-            Some(Err(err)) => {
-                let _ = file.flush().await;
-                drop(file);
-                let _ = worker_tx
-                    .send(WorkerMessage::Failed {
-                        error: DownloadError::Http(err),
-                    })
-                    .await;
+        }
+
+        if let Err(err) = file.flush().await {
+            drop(file);
+            let _ = worker_tx
+                .send(WorkerMessage::Failed {
+                    error: DownloadError::Io(err),
+                })
+                .await;
+            return;
+        }
+        drop(file);
+
+        if downloaded >= expected_total {
+            let _ = worker_tx
+                .send(WorkerMessage::Completed {
+                    segment_index: segment.segment_index,
+                })
+                .await;
+            return;
+        }
+
+        // Transient mid-stream drop or premature EOF: retry from exact `downloaded` byte offset.
+        let err = transient_stream_err.unwrap_or_else(|| {
+            DownloadError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!(
+                    "Segment {} ended early ({downloaded}/{expected_total} bytes)",
+                    segment.segment_index
+                ),
+            ))
+        });
+
+        if attempt < MAX_SEGMENT_RETRIES {
+            attempt += 1;
+            if sleep_or_stop(segment_backoff_delay(attempt), &mut stop_rx).await {
                 return;
             }
-            None => break,
+            continue;
         }
-    }
 
-    if let Err(err) = file.flush().await {
-        drop(file);
-        let _ = worker_tx
-            .send(WorkerMessage::Failed {
-                error: DownloadError::Io(err),
-            })
-            .await;
+        let _ = worker_tx.send(WorkerMessage::Failed { error: err }).await;
         return;
     }
-    drop(file);
-
-    if downloaded < expected_total {
-        let _ = worker_tx
-            .send(WorkerMessage::Failed {
-                error: DownloadError::Io(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    format!(
-                        "Segment {} ended early ({downloaded}/{expected_total} bytes)",
-                        segment.segment_index
-                    ),
-                )),
-            })
-            .await;
-        return;
-    }
-
-    let _ = worker_tx
-        .send(WorkerMessage::Completed {
-            segment_index: segment.segment_index,
-        })
-        .await;
 }
 
 /// Fallback single-threaded streaming downloader for servers without `Accept-Ranges`
@@ -1205,6 +1261,7 @@ async fn start_single_stream_download(
         headers: request.headers.sanitized(),
         tab_url: request.tab_url,
         category,
+        kind: DownloadKind::Http,
         status: PersistedStatus::Downloading,
         error_message: None,
         created_at: now,
@@ -2665,6 +2722,123 @@ mod tests {
         let expected_path = temp_dir.path().join("Compressed").join("bundle.zip");
         assert_eq!(PathBuf::from(&result.output_path), expected_path);
         assert_eq!(fs::read(&expected_path).await?, payload);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retries_transient_segment_failure_with_backoff(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let payload: Vec<u8> = (0..(256 * 1024))
+            .map(|i| ((i * 41 + 9) % 249) as u8)
+            .collect();
+        let data = Arc::new(payload.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let get_attempts = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&get_attempts);
+
+        let server_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = Arc::clone(&data);
+                let counter = Arc::clone(&counter);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let method = req
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("GET");
+
+                    if method == "HEAD" {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                        let _ = socket.shutdown().await;
+                        return;
+                    }
+
+                    let attempt_num = counter.fetch_add(1, Ordering::SeqCst);
+                    // Simulate transient HTTP 503 on first 2 Range GET attempts.
+                    if attempt_num < 2 {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        let _ = socket.shutdown().await;
+                        return;
+                    }
+
+                    let range_bounds = req.lines().find_map(|line| {
+                        let rest = strip_prefix_ignore_ascii_case(line.trim(), "range:")?;
+                        let spec = strip_prefix_ignore_ascii_case(rest.trim(), "bytes=")?;
+                        let (s, e) = spec.split_once('-')?;
+                        Some((s.trim().parse::<usize>().ok()?, e.trim().parse::<usize>().ok()?))
+                    });
+
+                    if let Some((start, end)) = range_bounds {
+                        let end = end.min(data.len() - 1);
+                        let slice = &data[start..=end];
+                        let head = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nConnection: close\r\n\r\n",
+                            slice.len(),
+                            data.len()
+                        );
+                        let _ = socket.write_all(head.as_bytes()).await;
+                        // On attempt 2, drop connection half-way to also exercise mid-stream EOF retry!
+                        if attempt_num == 2 && slice.len() > 16384 {
+                            let _ = socket.write_all(&slice[..16384]).await;
+                        } else {
+                            let _ = socket.write_all(slice).await;
+                        }
+                    }
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let temp_dir = tempfile::tempdir()?;
+        let db = DownloadDb::open_in_memory()?;
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let (tx, _rx) = mpsc::channel(64);
+        let (_control_tx, control_rx) = watch::channel(ControlSignal::Running);
+
+        let result = download_file(
+            &client,
+            &db,
+            DownloadRequest {
+                download_id: "retry-503".to_owned(),
+                url: format!("http://{addr}/flaky.bin"),
+                output_dir: temp_dir.path().to_path_buf(),
+                max_segments: 2,
+                headers: RequestHeaders::default(),
+                suggested_filename: None,
+                tab_url: None,
+                organize_by_category: false,
+            },
+            tx,
+            control_rx,
+            None,
+        )
+        .await?;
+
+        server_handle.abort();
+
+        assert_eq!(result.bytes_downloaded, payload.len() as u64);
+        assert_eq!(fs::read(&result.output_path).await?, payload);
+        // 2 initial 503s + 1 partial EOF + successful retries -> at least 5 GET attempts total
+        assert!(get_attempts.load(Ordering::SeqCst) >= 5);
 
         Ok(())
     }

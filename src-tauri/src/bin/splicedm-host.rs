@@ -1,15 +1,20 @@
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use splicedm_lib::protocol::{
-    default_bridge_config_path, load_bridge_config, read_native_message, write_native_message,
-    BridgeConfig, BridgeEnvelope, NativeRequest, NativeResponse,
+    default_bridge_config_path, default_host_config_path, load_bridge_config, load_host_config,
+    read_native_message, write_native_message, BridgeConfig, BridgeEnvelope, NativeRequest,
+    NativeResponse,
 };
 
 const BRIDGE_IO_TIMEOUT: Duration = Duration::from_secs(3);
+const AUTO_LAUNCH_WAIT: Duration = Duration::from_secs(7);
+const AUTO_LAUNCH_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 fn connect_bridge() -> Result<(TcpStream, BridgeConfig), NativeResponse> {
     let Some(config_path) = default_bridge_config_path() else {
@@ -37,6 +42,71 @@ fn connect_bridge() -> Result<(TcpStream, BridgeConfig), NativeResponse> {
     Ok((stream, config))
 }
 
+fn resolve_desktop_executable() -> Option<PathBuf> {
+    if let Some(host_cfg_path) = default_host_config_path() {
+        if let Ok(cfg) = load_host_config(&host_cfg_path) {
+            let candidate = PathBuf::from(cfg.exe_path);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    // Fallback: look for sibling `splicedm(.exe)` next to `splicedm-host(.exe)`.
+    let current = std::env::current_exe().ok()?;
+    let parent = current.parent()?;
+    #[cfg(target_os = "windows")]
+    let sibling = parent.join("splicedm.exe");
+    #[cfg(not(target_os = "windows"))]
+    let sibling = parent.join("splicedm");
+
+    if sibling.is_file() {
+        Some(sibling)
+    } else {
+        None
+    }
+}
+
+/// Spawns SpliceDM desktop detached and waits until its loopback bridge comes online.
+fn try_auto_launch_and_connect() -> Result<(TcpStream, BridgeConfig), NativeResponse> {
+    let exe_path = resolve_desktop_executable().ok_or_else(|| NativeResponse::Error {
+        code: "APP_NOT_RUNNING".to_owned(),
+        message: "SpliceDM desktop app is not running and executable path could not be located."
+            .to_owned(),
+    })?;
+
+    let mut cmd = Command::new(&exe_path);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+
+    cmd.spawn().map_err(|err| NativeResponse::Error {
+        code: "AUTO_LAUNCH_FAILED".to_owned(),
+        message: format!("Could not auto-launch SpliceDM: {err}"),
+    })?;
+
+    let deadline = Instant::now() + AUTO_LAUNCH_WAIT;
+    while Instant::now() < deadline {
+        thread::sleep(AUTO_LAUNCH_POLL_INTERVAL);
+        if let Ok(conn) = connect_bridge() {
+            return Ok(conn);
+        }
+    }
+
+    Err(NativeResponse::Error {
+        code: "APP_LAUNCH_TIMEOUT".to_owned(),
+        message: "SpliceDM desktop launched but bridge did not become ready in time.".to_owned(),
+    })
+}
+
 fn write_envelope(writer: &mut TcpStream, token: &str, request: NativeRequest) -> io::Result<()> {
     let envelope = BridgeEnvelope {
         token: token.to_owned(),
@@ -50,17 +120,26 @@ fn write_envelope(writer: &mut TcpStream, token: &str, request: NativeRequest) -
 }
 
 fn forward_oneshot(request: NativeRequest) -> NativeResponse {
+    let allow_auto_launch = matches!(request, NativeRequest::HandoffDownload { .. });
+
     let (stream, config) = match connect_bridge() {
         Ok(pair) => pair,
         Err(err_resp) => {
-            return match request {
-                NativeRequest::Ping => NativeResponse::Pong {
-                    desktop_connected: false,
-                    extension_subscribed: false,
-                    version: env!("CARGO_PKG_VERSION").to_owned(),
-                },
-                _ => err_resp,
-            };
+            if allow_auto_launch {
+                match try_auto_launch_and_connect() {
+                    Ok(pair) => pair,
+                    Err(launch_err) => return launch_err,
+                }
+            } else {
+                return match request {
+                    NativeRequest::Ping => NativeResponse::Pong {
+                        desktop_connected: false,
+                        extension_subscribed: false,
+                        version: env!("CARGO_PKG_VERSION").to_owned(),
+                    },
+                    _ => err_resp,
+                };
+            }
         }
     };
 

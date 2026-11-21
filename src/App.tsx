@@ -43,7 +43,7 @@ function extractErrorMessage(err: unknown): string {
 function recordToUiItem(rec: DownloadRecord): DownloadItemState {
   return {
     id: rec.id,
-    kind: "http",
+    kind: rec.kind ?? "http",
     category: rec.category ?? "other",
     url: rec.url,
     fileName: rec.fileName,
@@ -55,7 +55,7 @@ function recordToUiItem(rec: DownloadRecord): DownloadItemState {
     supportsRanges: rec.supportsRanges,
     segmentCount: rec.segmentCount,
     segments: rec.segments,
-    stageLabel: null,
+    stageLabel: rec.kind === "media" ? "yt-dlp" : null,
     status: rec.status,
     errorMessage: rec.errorMessage,
   };
@@ -780,13 +780,17 @@ export default function App() {
   }
 
   async function handleDelete(item: DownloadItemState) {
-    if (item.kind === "media") {
-      setDownloads((prev) => prev.filter((d) => d.id !== item.id));
-      return;
-    }
     try {
       await invoke("delete_download", { downloadId: item.id });
       setDownloads((prev) => prev.filter((d) => d.id !== item.id));
+    } catch (err) {
+      setFormError(extractErrorMessage(err));
+    }
+  }
+
+  async function handleOpenFile(path: string) {
+    try {
+      await invoke("open_file", { path });
     } catch (err) {
       setFormError(extractErrorMessage(err));
     }
@@ -1051,6 +1055,7 @@ export default function App() {
                   onPause={() => void handlePause(item.id)}
                   onResume={() => void handleResume(item.id)}
                   onCancel={() => void handleCancel(item.id)}
+                  onOpenFile={(path) => void handleOpenFile(path)}
                   onReveal={(path) => void handleRevealInFolder(path)}
                   onDelete={() => void handleDelete(item)}
                 />

@@ -11,6 +11,7 @@ use tokio::sync::{mpsc, watch};
 use url::Url;
 
 use crate::categories::{classify_file, resolve_target_dir, FileCategory};
+use crate::db::{now_epoch_ms, DownloadDb, DownloadKind, DownloadRecord, PersistedStatus};
 use crate::downloader::{resolve_unique_path, sanitize_filename};
 use crate::error::DownloadError;
 use crate::protocol::RequestHeaders;
@@ -302,8 +303,10 @@ async fn run_ytdlp_inspect(
 
 /// Downloads a streaming URL using the bundled `yt-dlp` sidecar and merges separate
 /// video/audio streams (or remuxes raw `.ts` HLS output) using the bundled `ffmpeg` sidecar.
+/// Persists the download lifecycle into SQLite so media history survives app restarts.
 pub async fn download_media_stream(
     app: &AppHandle,
+    db: &DownloadDb,
     request: MediaDownloadRequest,
     progress_tx: mpsc::Sender<MediaDownloadEvent>,
     mut control_rx: watch::Receiver<ControlSignal>,
@@ -361,6 +364,31 @@ pub async fn download_media_stream(
     let temp_dir = target_dir.join(format!(".splicedm-tmp-{short_id}"));
     fs::create_dir_all(&temp_dir).await?;
 
+    let now = now_epoch_ms();
+    let initial_record = DownloadRecord {
+        id: request.download_id.clone(),
+        url: trimmed_url.clone(),
+        file_name: display_title.clone(),
+        output_path: target_dir.to_string_lossy().into_owned(),
+        part_path: temp_dir.to_string_lossy().into_owned(),
+        total_bytes: None,
+        bytes_downloaded: 0,
+        supports_ranges: false,
+        segment_count: 1,
+        etag: None,
+        last_modified: None,
+        headers: request.headers.sanitized(),
+        tab_url: None,
+        category,
+        kind: DownloadKind::Media,
+        status: PersistedStatus::Downloading,
+        error_message: None,
+        created_at: now,
+        updated_at: now,
+        segments: Vec::new(),
+    };
+    let _ = db.insert_download(initial_record).await;
+
     let _ = progress_tx
         .send(MediaDownloadEvent::Started {
             download_id: request.download_id.clone(),
@@ -401,6 +429,18 @@ pub async fn download_media_stream(
             let output_path = final_path.to_string_lossy().into_owned();
             let elapsed_ms = started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
 
+            let _ = db
+                .update_media_outcome(
+                    request.download_id.clone(),
+                    Some(file_name.clone()),
+                    Some(output_path.clone()),
+                    Some(bytes_downloaded),
+                    Some(bytes_downloaded),
+                    PersistedStatus::Completed,
+                    None,
+                )
+                .await;
+
             let _ = progress_tx
                 .send(MediaDownloadEvent::Finished {
                     download_id: request.download_id.clone(),
@@ -423,6 +463,17 @@ pub async fn download_media_stream(
             })
         }
         Err(DownloadError::Cancelled) => {
+            let _ = db
+                .update_media_outcome(
+                    request.download_id.clone(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    PersistedStatus::Cancelled,
+                    None,
+                )
+                .await;
             let _ = progress_tx
                 .send(MediaDownloadEvent::Cancelled {
                     download_id: request.download_id,
@@ -431,6 +482,17 @@ pub async fn download_media_stream(
             Err(DownloadError::Cancelled)
         }
         Err(err) => {
+            let _ = db
+                .update_media_outcome(
+                    request.download_id.clone(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    PersistedStatus::Failed,
+                    Some(err.to_string()),
+                )
+                .await;
             let _ = progress_tx
                 .send(MediaDownloadEvent::Failed {
                     download_id: request.download_id,

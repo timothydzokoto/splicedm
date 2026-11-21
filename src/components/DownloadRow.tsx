@@ -1,10 +1,18 @@
+import { useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import {
+  Check,
   ChevronDown,
   ChevronUp,
+  Copy,
+  ExternalLink,
   FolderOpen,
+  Loader2,
   Pause,
   Play,
   RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
   Trash2,
   X,
 } from "lucide-react";
@@ -25,6 +33,7 @@ interface DownloadRowProps {
   onPause: () => void;
   onResume: () => void;
   onCancel: () => void;
+  onOpenFile: (path: string) => void;
   onReveal: (path: string) => void;
   onDelete: () => void;
 }
@@ -36,9 +45,16 @@ export function DownloadRow({
   onPause,
   onResume,
   onCancel,
+  onOpenFile,
   onReveal,
   onDelete,
 }: DownloadRowProps) {
+  const [sha256, setSha256] = useState<string | null>(null);
+  const [hashing, setHashing] = useState(false);
+  const [hashError, setHashError] = useState<string | null>(null);
+  const [expectedHash, setExpectedHash] = useState("");
+  const [copied, setCopied] = useState(false);
+
   const isActive =
     item.status === "connecting" ||
     item.status === "downloading" ||
@@ -66,6 +82,45 @@ export function DownloadRow({
   const eta =
     item.status === "downloading"
       ? formatEta(item.bytesDownloaded, item.totalBytes, item.speedBps)
+      : null;
+
+  async function handleComputeHash() {
+    if (!item.outputPath || hashing) return;
+    setHashing(true);
+    setHashError(null);
+    try {
+      const digest = await invoke<string>("compute_file_sha256", {
+        path: item.outputPath,
+      });
+      setSha256(digest);
+    } catch (err) {
+      const msg =
+        err && typeof err === "object" && "message" in err
+          ? String((err as { message: unknown }).message)
+          : "Failed to compute SHA-256";
+      setHashError(msg);
+    } finally {
+      setHashing(false);
+    }
+  }
+
+  async function handleCopyHash() {
+    if (!sha256) return;
+    try {
+      await navigator.clipboard.writeText(sha256);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1600);
+    } catch {
+      // Clipboard denied.
+    }
+  }
+
+  const normalizedExpected = expectedHash.trim().toLowerCase();
+  const hashVerdict =
+    sha256 && normalizedExpected
+      ? sha256 === normalizedExpected
+        ? "match"
+        : "mismatch"
       : null;
 
   return (
@@ -151,10 +206,7 @@ export function DownloadRow({
           </div>
         </div>
 
-        <div
-          className="dl-actions"
-          onClick={(e) => e.stopPropagation()}
-        >
+        <div className="dl-actions" onClick={(e) => e.stopPropagation()}>
           {canPause && (
             <button
               type="button"
@@ -176,14 +228,24 @@ export function DownloadRow({
             </button>
           )}
           {!isActive && item.status === "completed" && item.outputPath && (
-            <button
-              type="button"
-              className="row-btn"
-              onClick={() => onReveal(item.outputPath as string)}
-              title="Show in folder"
-            >
-              <FolderOpen size={14} />
-            </button>
+            <>
+              <button
+                type="button"
+                className="row-btn"
+                onClick={() => onOpenFile(item.outputPath as string)}
+                title="Open file"
+              >
+                <ExternalLink size={14} />
+              </button>
+              <button
+                type="button"
+                className="row-btn"
+                onClick={() => onReveal(item.outputPath as string)}
+                title="Show in folder"
+              >
+                <FolderOpen size={14} />
+              </button>
+            </>
           )}
           {isActive ? (
             <button
@@ -266,6 +328,62 @@ export function DownloadRow({
               {item.url}
             </span>
           </div>
+
+          {item.status === "completed" && item.outputPath && (
+            <div className="checksum-box">
+              <div className="checksum-top">
+                <span className="inspector-label">SHA-256 Checksum</span>
+                <div className="checksum-actions">
+                  {sha256 && (
+                    <button
+                      type="button"
+                      className="btn-subtle"
+                      onClick={() => void handleCopyHash()}
+                    >
+                      {copied ? <Check size={12} /> : <Copy size={12} />}
+                      {copied ? "Copied" : "Copy"}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-subtle"
+                    onClick={() => void handleComputeHash()}
+                    disabled={hashing}
+                  >
+                    {hashing ? <Loader2 size={12} className="spin" /> : <ShieldCheck size={12} />}
+                    {hashing ? "Hashing..." : sha256 ? "Recompute" : "Verify SHA-256"}
+                  </button>
+                </div>
+              </div>
+
+              {sha256 && (
+                <>
+                  <code className="checksum-digest">{sha256}</code>
+                  <div className="checksum-compare">
+                    <input
+                      type="text"
+                      className="checksum-input"
+                      placeholder="Paste expected SHA-256 hash to compare..."
+                      value={expectedHash}
+                      onChange={(e) => setExpectedHash(e.target.value)}
+                    />
+                    {hashVerdict === "match" && (
+                      <span className="verdict-pill verdict-match">
+                        <ShieldCheck size={12} /> Match
+                      </span>
+                    )}
+                    {hashVerdict === "mismatch" && (
+                      <span className="verdict-pill verdict-mismatch">
+                        <ShieldAlert size={12} /> Mismatch
+                      </span>
+                    )}
+                  </div>
+                </>
+              )}
+
+              {hashError && <div className="dl-inline-error">{hashError}</div>}
+            </div>
+          )}
 
           {item.errorMessage && item.status === "failed" && (
             <div className="dl-inline-error" role="alert">

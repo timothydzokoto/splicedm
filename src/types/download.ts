@@ -58,6 +58,7 @@ export interface DownloadRecord {
   etag: string | null;
   lastModified: string | null;
   category: FileCategory;
+  kind: "http" | "media";
   status: PersistedStatus;
   errorMessage: string | null;
   createdAt: number;

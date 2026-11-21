@@ -1,4 +1,5 @@
-import { Folder, RotateCcw, X } from "lucide-react";
+import { open } from "@tauri-apps/plugin-dialog";
+import { Folder, FolderSearch, RotateCcw, X } from "lucide-react";
 import { ALL_CATEGORIES, CATEGORY_LABELS } from "./CategoryIcon";
 
 const SEGMENT_OPTIONS = [1, 4, 8, 16] as const;
@@ -28,6 +29,22 @@ export function SettingsModal({
   onThemeChange,
   onClose,
 }: SettingsModalProps) {
+  async function handleBrowseFolder() {
+    try {
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        defaultPath: outputDir.trim() || defaultDownloadDir || undefined,
+        title: "Select Base Download Folder",
+      });
+      if (typeof selected === "string" && selected.trim()) {
+        onOutputDirChange(selected);
+      }
+    } catch {
+      // Dialog cancelled or unavailable.
+    }
+  }
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <section
@@ -71,6 +88,15 @@ export function SettingsModal({
                   onChange={(e) => onOutputDirChange(e.target.value)}
                 />
               </div>
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => void handleBrowseFolder()}
+                title="Browse for download folder"
+              >
+                <FolderSearch size={14} />
+                <span>Browse</span>
+              </button>
               {defaultDownloadDir && outputDir !== defaultDownloadDir && (
                 <button
                   type="button"

@@ -7,11 +7,15 @@ mod media;
 pub mod protocol;
 mod state;
 
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use sha2::{Digest, Sha256};
 use tauri::ipc::Channel;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -28,8 +32,38 @@ use crate::media::{
     inspect_media_formats as engine_inspect_media_formats, MediaDownloadEvent,
     MediaDownloadRequest, MediaDownloadResult, MediaInfo, StreamKind,
 };
-use crate::protocol::{RequestHeaders, BRIDGE_CONFIG_FILENAME};
+use crate::protocol::{
+    HostLaunchConfig, RequestHeaders, BRIDGE_CONFIG_FILENAME, HOST_CONFIG_FILENAME,
+};
 use crate::state::DownloadManagerState;
+
+#[tauri::command]
+fn open_file(path: String) -> Result<(), DownloadError> {
+    let target = PathBuf::from(path.trim());
+    if !target.exists() {
+        return Err(DownloadError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("File not found on disk: {}", target.display()),
+        )));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer").arg(&target).spawn()?;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(&target).spawn()?;
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open").arg(&target).spawn()?;
+    }
+
+    Ok(())
+}
 
 #[tauri::command]
 fn reveal_in_folder(path: String) -> Result<(), DownloadError> {
@@ -64,6 +98,36 @@ fn reveal_in_folder(path: String) -> Result<(), DownloadError> {
     }
 
     Ok(())
+}
+
+fn compute_sha256_path(path: &Path) -> Result<String, DownloadError> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+#[tauri::command]
+async fn compute_file_sha256(path: String) -> Result<String, DownloadError> {
+    let target = PathBuf::from(path.trim());
+    tokio::task::spawn_blocking(move || compute_sha256_path(&target))
+        .await
+        .map_err(|err| DownloadError::TaskJoin(err.to_string()))?
 }
 
 #[tauri::command]
@@ -139,6 +203,7 @@ async fn download_media_stream(
 
     let result = engine_download_media_stream(
         &app,
+        state.db(),
         MediaDownloadRequest {
             download_id: id.clone(),
             url,
@@ -330,10 +395,52 @@ async fn clear_finished_downloads(
     Ok(removed)
 }
 
+fn show_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+}
+
+fn setup_system_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    let show_item = MenuItem::with_id(app, "tray-show", "Show SpliceDM", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "tray-quit", "Quit SpliceDM", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+
+    let mut builder = TrayIconBuilder::with_id("splicedm-tray")
+        .tooltip("SpliceDM — Download Manager")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app_handle, event| match event.id.as_ref() {
+            "tray-show" => show_main_window(app_handle),
+            "tray-quit" => app_handle.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+
+    let _tray = builder.build(app)?;
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let data_dir = app
                 .path()
@@ -344,6 +451,19 @@ pub fn run() {
                 })?;
             let db_path = data_dir.join("splicedm.db");
             let bridge_config_path = data_dir.join(BRIDGE_CONFIG_FILENAME);
+            let host_config_path = data_dir.join(HOST_CONFIG_FILENAME);
+
+            // Persist current executable path so `splicedm-host` can auto-launch SpliceDM
+            // when a Chrome download is intercepted while the desktop app is closed.
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::fs::create_dir_all(&data_dir);
+                let host_cfg = HostLaunchConfig {
+                    exe_path: exe.to_string_lossy().into_owned(),
+                };
+                if let Ok(json) = serde_json::to_string_pretty(&host_cfg) {
+                    let _ = std::fs::write(&host_config_path, json);
+                }
+            }
 
             let manager_state = DownloadManagerState::new(&db_path)
                 .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
@@ -355,14 +475,13 @@ pub fn run() {
                     .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
             app.manage(bridge_server);
 
+            setup_system_tray(app)?;
+
             let handle_for_handoff = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 while let Some(event) = handoff_rx.recv().await {
                     let _ = handle_for_handoff.emit("browser-handoff", &event);
-                    if let Some(win) = handle_for_handoff.get_webview_window("main") {
-                        let _ = win.unminimize();
-                        let _ = win.set_focus();
-                    }
+                    show_main_window(&handle_for_handoff);
                 }
             });
 
@@ -376,9 +495,18 @@ pub fn run() {
 
             Ok(())
         })
+        .on_window_event(|window, event| {
+            // Keep active transfers and the Chrome bridge alive in the system tray on close.
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             get_default_download_dir,
+            open_file,
             reveal_in_folder,
+            compute_file_sha256,
             get_bridge_status,
             detect_stream_url,
             inspect_media_formats,
@@ -396,5 +524,31 @@ pub fn run() {
     if let Err(err) = app {
         eprintln!("Failed to run SpliceDM Tauri application: {err}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computes_sha256_digest_accurately() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+
+        // Canonical NIST FIPS 180-4 test vectors.
+        let abc_path = dir.path().join("abc.txt");
+        std::fs::write(&abc_path, b"abc")?;
+        assert_eq!(
+            compute_sha256_path(&abc_path)?,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let empty_path = dir.path().join("empty.bin");
+        std::fs::write(&empty_path, b"")?;
+        assert_eq!(
+            compute_sha256_path(&empty_path)?,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        Ok(())
     }
 }
