@@ -6,6 +6,7 @@ logs
 node_modules
 dist
 dist-ssr
+dist-release
 extension/node_modules
 extension/dist
 

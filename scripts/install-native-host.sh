@@ -51,6 +51,9 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     "$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts"
     "$HOME/Library/Application Support/Microsoft Edge/NativeMessagingHosts"
     "$HOME/Library/Application Support/Chromium/NativeMessagingHosts"
+    "$HOME/Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts"
+    "$HOME/Library/Application Support/Vivaldi/NativeMessagingHosts"
+    "$HOME/Library/Application Support/Arc/User Data/NativeMessagingHosts"
   )
   FIREFOX_DIR="$HOME/Library/Application Support/Mozilla/NativeMessagingHosts"
 else
@@ -58,6 +61,8 @@ else
     "$HOME/.config/google-chrome/NativeMessagingHosts"
     "$HOME/.config/microsoft-edge/NativeMessagingHosts"
     "$HOME/.config/chromium/NativeMessagingHosts"
+    "$HOME/.config/BraveSoftware/Brave-Browser/NativeMessagingHosts"
+    "$HOME/.config/vivaldi/NativeMessagingHosts"
   )
   FIREFOX_DIR="$HOME/.mozilla/native-messaging-hosts"
 fi

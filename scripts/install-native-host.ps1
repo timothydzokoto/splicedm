@@ -77,6 +77,8 @@ $firefoxManifest = @{
 $registryTargets = @(
     @{ Name = "Google Chrome"; Key = "HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.splicedm.host"; Manifest = $chromiumManifestPath },
     @{ Name = "Microsoft Edge"; Key = "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\com.splicedm.host"; Manifest = $chromiumManifestPath },
+    @{ Name = "Brave Browser"; Key = "HKCU:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.splicedm.host"; Manifest = $chromiumManifestPath },
+    @{ Name = "Vivaldi"; Key = "HKCU:\Software\Vivaldi\NativeMessagingHosts\com.splicedm.host"; Manifest = $chromiumManifestPath },
     @{ Name = "Mozilla Firefox"; Key = "HKCU:\Software\Mozilla\NativeMessagingHosts\com.splicedm.host"; Manifest = $firefoxManifestPath }
 )
 

@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  frontend-and-extension:
+    name: TypeScript & Extension Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install desktop frontend dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Build desktop frontend
+        run: pnpm run build
+      - name: Install & build browser extension
+        run: |
+          pnpm --dir extension install --frozen-lockfile
+          pnpm --dir extension run build
+
+  rust-tests:
+    name: Rust Tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            triple: x86_64-unknown-linux-gnu
+            ext: ""
+          - os: windows-latest
+            triple: x86_64-pc-windows-msvc
+            ext: ".exe"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Linux Tauri dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - name: Create sidecar placeholders for cargo test compilation
+        shell: bash
+        run: |
+          mkdir -p src-tauri/binaries
+          touch "src-tauri/binaries/yt-dlp-${{ matrix.triple }}${{ matrix.ext }}"
+          touch "src-tauri/binaries/ffmpeg-${{ matrix.triple }}${{ matrix.ext }}"
+          touch "src-tauri/binaries/splicedm-native-host-${{ matrix.triple }}${{ matrix.ext }}"
+
+      - name: Run Rust unit and integration tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml

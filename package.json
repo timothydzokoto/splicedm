@@ -1,13 +1,14 @@
 {
   "name": "splicedm",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.4.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "ext:build": "pnpm --dir extension run build"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.5.0",

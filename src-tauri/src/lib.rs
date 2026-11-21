@@ -81,6 +81,208 @@ async fn update_ytdlp(app: AppHandle) -> Result<String, DownloadError> {
     engine_update_ytdlp(&app).await
 }
 
+fn validate_chromium_extension_id(raw: &str) -> Result<String, DownloadError> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.len() == 32 && trimmed.bytes().all(|b| (b'a'..=b'p').contains(&b)) {
+        Ok(trimmed)
+    } else {
+        Err(DownloadError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Invalid Extension ID: expected 32 lowercase letters (a-p) from chrome://extensions",
+        )))
+    }
+}
+
+fn build_native_host_manifests(host_path: &Path, extension_id: &str) -> (String, String) {
+    let host_str = host_path.to_string_lossy().into_owned();
+    let chromium = serde_json::json!({
+        "name": "com.splicedm.host",
+        "description": "SpliceDM Native Messaging Host",
+        "path": host_str,
+        "type": "stdio",
+        "allowed_origins": [format!("chrome-extension://{extension_id}/")]
+    });
+    let firefox = serde_json::json!({
+        "name": "com.splicedm.host",
+        "description": "SpliceDM Native Messaging Host",
+        "path": host_path.to_string_lossy().into_owned(),
+        "type": "stdio",
+        "allowed_extensions": ["splicedm@splicedm.app"]
+    });
+    (
+        serde_json::to_string_pretty(&chromium).unwrap_or_default(),
+        serde_json::to_string_pretty(&firefox).unwrap_or_default(),
+    )
+}
+
+fn resolve_splicedm_host_binary() -> Result<PathBuf, DownloadError> {
+    let exe_dir = std::env::current_exe()?
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| {
+            DownloadError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "Could not determine application executable directory",
+            ))
+        })?;
+    let candidates: &[&str] = if cfg!(target_os = "windows") {
+        &["splicedm-native-host.exe", "splicedm-host.exe"]
+    } else {
+        &["splicedm-native-host", "splicedm-host"]
+    };
+    for bin_name in candidates {
+        let direct = exe_dir.join(bin_name);
+        if direct.exists() {
+            return Ok(direct);
+        }
+    }
+
+    if let Ok(entries) = std::fs::read_dir(&exe_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if (name_str.starts_with("splicedm-native-host")
+                || name_str.starts_with("splicedm-host"))
+                && entry.path().is_file()
+            {
+                return Ok(entry.path());
+            }
+        }
+    }
+
+    Err(DownloadError::Io(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        format!(
+            "Native host binary not found in {}",
+            exe_dir.display()
+        ),
+    )))
+}
+
+#[tauri::command]
+fn register_native_host(app: AppHandle, extension_id: String) -> Result<String, DownloadError> {
+    let ext_id = validate_chromium_extension_id(&extension_id)?;
+    let host_bin = resolve_splicedm_host_binary()?;
+    let (chromium_json, firefox_json) = build_native_host_manifests(&host_bin, &ext_id);
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let base_dir = app
+            .path()
+            .app_local_data_dir()
+            .or_else(|_| app.path().app_data_dir())
+            .map_err(|_| DownloadError::NoSystemDir("app_data_dir"))?;
+        let manifest_dir = base_dir.join("native-messaging");
+        std::fs::create_dir_all(&manifest_dir)?;
+
+        let chromium_path = manifest_dir.join("com.splicedm.host.chromium.json");
+        let firefox_path = manifest_dir.join("com.splicedm.host.firefox.json");
+        std::fs::write(&chromium_path, chromium_json)?;
+        std::fs::write(&firefox_path, firefox_json)?;
+
+        let targets = [
+            (
+                "HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\com.splicedm.host",
+                &chromium_path,
+            ),
+            (
+                "HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\com.splicedm.host",
+                &chromium_path,
+            ),
+            (
+                "HKCU\\Software\\BraveSoftware\\Brave-Browser\\NativeMessagingHosts\\com.splicedm.host",
+                &chromium_path,
+            ),
+            (
+                "HKCU\\Software\\Vivaldi\\NativeMessagingHosts\\com.splicedm.host",
+                &chromium_path,
+            ),
+            (
+                "HKCU\\Software\\Mozilla\\NativeMessagingHosts\\com.splicedm.host",
+                &firefox_path,
+            ),
+        ];
+
+        for (reg_key, manifest_path) in targets {
+            let status = std::process::Command::new("reg")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args([
+                    "add",
+                    reg_key,
+                    "/ve",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &manifest_path.to_string_lossy(),
+                    "/f",
+                ])
+                .status()?;
+            if !status.success() {
+                return Err(DownloadError::Io(std::io::Error::other(format!(
+                    "Failed to write registry key {reg_key}"
+                ))));
+            }
+        }
+
+        Ok("Registered for Chrome, Edge, Brave, Vivaldi & Firefox. Reload the extension to connect."
+            .to_owned())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = &app;
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or(DownloadError::NoSystemDir("HOME"))?;
+        let app_support = home.join("Library/Application Support");
+        let chromium_dirs = [
+            app_support.join("Google/Chrome/NativeMessagingHosts"),
+            app_support.join("Microsoft Edge/NativeMessagingHosts"),
+            app_support.join("Chromium/NativeMessagingHosts"),
+            app_support.join("BraveSoftware/Brave-Browser/NativeMessagingHosts"),
+            app_support.join("Vivaldi/NativeMessagingHosts"),
+            app_support.join("Arc/User Data/NativeMessagingHosts"),
+        ];
+        for dir in chromium_dirs {
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join("com.splicedm.host.json"), &chromium_json)?;
+        }
+        let ff_dir = app_support.join("Mozilla/NativeMessagingHosts");
+        std::fs::create_dir_all(&ff_dir)?;
+        std::fs::write(ff_dir.join("com.splicedm.host.json"), &firefox_json)?;
+        Ok("Registered for Chrome, Edge, Brave, Vivaldi, Arc & Firefox. Reload the extension."
+            .to_owned())
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let _ = &app;
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or(DownloadError::NoSystemDir("HOME"))?;
+        let config_dir = home.join(".config");
+        let chromium_dirs = [
+            config_dir.join("google-chrome/NativeMessagingHosts"),
+            config_dir.join("microsoft-edge/NativeMessagingHosts"),
+            config_dir.join("chromium/NativeMessagingHosts"),
+            config_dir.join("BraveSoftware/Brave-Browser/NativeMessagingHosts"),
+            config_dir.join("vivaldi/NativeMessagingHosts"),
+        ];
+        for dir in chromium_dirs {
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join("com.splicedm.host.json"), &chromium_json)?;
+        }
+        let ff_dir = home.join(".mozilla/native-messaging-hosts");
+        std::fs::create_dir_all(&ff_dir)?;
+        std::fs::write(ff_dir.join("com.splicedm.host.json"), &firefox_json)?;
+        Ok("Registered for Chrome, Edge, Chromium, Brave, Vivaldi & Firefox. Reload the extension."
+            .to_owned())
+    }
+}
+
 #[tauri::command]
 fn open_file(path: String) -> Result<(), DownloadError> {
     let target = PathBuf::from(path.trim());
@@ -676,6 +878,7 @@ pub fn run() {
             set_max_concurrent_downloads,
             get_ytdlp_version,
             update_ytdlp,
+            register_native_host,
             open_file,
             reveal_in_folder,
             compute_file_sha256,
@@ -723,6 +926,22 @@ mod tests {
             compute_sha256_path(&empty_path)?,
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn validates_extension_id_and_builds_native_manifests() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let valid_id = "nlainbdeimpdoacbbdgjfamooghpopoi";
+        assert_eq!(validate_chromium_extension_id(valid_id)?, valid_id);
+        assert!(validate_chromium_extension_id("short").is_err());
+        assert!(validate_chromium_extension_id("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz").is_err());
+
+        let (chromium, firefox) =
+            build_native_host_manifests(Path::new("/opt/splicedm/splicedm-host"), valid_id);
+        assert!(chromium.contains("chrome-extension://nlainbdeimpdoacbbdgjfamooghpopoi/"));
+        assert!(chromium.contains("\"com.splicedm.host\""));
+        assert!(firefox.contains("\"splicedm@splicedm.app\""));
         Ok(())
     }
 }

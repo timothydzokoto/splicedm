@@ -12,22 +12,27 @@
 
 ## Features
 
-- **Multi-Segment Parallel HTTP/HTTPS Engine**
+- **Multi-Segment Parallel HTTP/HTTPS Engine + Dynamic Work Stealing**
   - Probes servers via `HEAD` for `Accept-Ranges: bytes` and `Content-Length`, splitting files into 1–16 concurrent HTTP `Range` streams writing directly at exact byte offsets (`SeekFrom::Start`).
-  - Automatic single-stream fallback when a server does not support byte ranges, disallows `HEAD`, or serves files smaller than 64 KiB.
-  - Real-time throttled progress (`bytes`, `total`, EMA-smoothed speed, and IDM-style per-segment progress grid) streamed over Tauri IPC Channels (`tauri::ipc::Channel`).
-- **Crash-Safe SQLite Persistence & Resume**
-  - Persists download metadata, segment byte offsets, `ETag`/`Last-Modified`, and request headers in a bundled SQLite database (WAL mode).
-  - Atomic `.part` staging files with automatic startup recovery so interrupted or paused downloads resume cleanly across app restarts.
-- **Streaming Media Extraction & Lossless Merging (`yt-dlp` + `ffmpeg`)**
-  - Automatically detects YouTube, HLS (`.m3u8`), DASH (`.mpd`), and major video platforms.
-  - Extracts available quality formats via the bundled `yt-dlp` sidecar and losslessly merges separate video/audio streams (or remuxes raw HLS `.ts` streams) using the bundled `ffmpeg` sidecar.
-- **Manifest V3 Browser Companion (Chrome / Edge / Firefox)**
-  - Intercepts direct file downloads (`chrome.downloads`) and hands off URLs, cookies, `User-Agent`, and `Referer` headers to the desktop engine via Native Messaging (`com.splicedm.host`), falling back to the browser automatically if SpliceDM is closed.
-  - Sniffs HLS (`.m3u8`) and DASH (`.mpd`) network manifests (`chrome.webRequest`) per tab with one-click handoff from the extension popup.
-- **Smart CDN Auto-Recovery**
-  - Maintains a persistent bidirectional Native Messaging channel (`Subscribe` ↔ `RefreshCredentials`).
-  - If a multi-segment download fails mid-transfer with `HTTP 403 Forbidden`, `401 Unauthorized`, or `410 Gone`, the Rust core checkpoints exact segment offsets, requests fresh cookies/headers/URL from the browser extension, persists them to SQLite, and resumes seamlessly.
+  - **IDM-style work stealing:** When a fast segment completes early, it automatically splits the slowest active remaining segment (`>= 256 KiB`) in half with zero byte overlap or gaps.
+  - Per-segment exponential-backoff retries (`408`/`429`/`5xx`/EOF) and automatic single-stream fallback when a server does not support byte ranges.
+- **Live Speed Limiter, Concurrency Queue & Scheduler**
+  - Live async token-bucket **Global Speed Limit** adjustable mid-transfer (also forwarded to `yt-dlp` via `--limit-rate`).
+  - Configurable **Max Concurrent Downloads** (`1..=8`) with automatic `queued` state and instant slot handoff.
+  - **Batch URL Import** (multi-line paste or `.txt` list), **Download Scheduler** (`HH:MM` start/stop windows), and completion chimes/toasts.
+- **Crash-Safe SQLite Persistence, Auto-Categorization & Checksums**
+  - Persists both HTTP and `yt-dlp` media downloads, dynamic segment offsets, `ETag`/`Last-Modified`, and request headers in bundled SQLite (WAL mode).
+  - Auto-sorts completed files into `Video/`, `Audio/`, `Programs/`, `Compressed/`, `Documents/`, `Images/`, and `Other/` subfolders, with built-in **Open File**, **Reveal in Folder**, and streaming **SHA-256 checksum verification**.
+  - **System Tray** support (closing the window minimizes to tray so active transfers and browser handoffs stay alive).
+- **Streaming Media Extraction, Playlists, Subtitles & Writable `yt-dlp` Auto-Updater**
+  - Detects YouTube videos & **playlists** (`--flat-playlist` checklist picker), HLS (`.m3u8`), DASH (`.mpd`), and embedded streaming players.
+  - Losslessly merges video + audio and optional **English subtitles** (`mov_text` / `srt`) via the bundled `ffmpeg` sidecar.
+  - Seeds a writable `yt-dlp` binary inside `<app_data_dir>/bin/` with a one-click **Update `yt-dlp`** button in Settings.
+- **Manifest V3 Browser Companion (Chrome / Edge / Brave / Vivaldi / Firefox)**
+  - Intercepts direct file downloads (`chrome.downloads`) and hands off URLs, cookies, `User-Agent`, and `Referer` headers via Native Messaging (`com.splicedm.host`), auto-launching SpliceDM if closed.
+  - **IDM-style floating "Download with SpliceDM" overlay button** on web `<video>` players (Shadow DOM, iframe-aware) + per-tab HLS/DASH stream sniffer capturing iframe `Referer`/`Cookie` headers.
+  - **Smart CDN Auto-Recovery:** Automatically refreshes expired `403`/`401`/`410` cookies/tokens mid-download via bidirectional Native Messaging without losing progress.
+  - **One-click in-app host registration** in **Settings → Browser Extension Host** (no manual shell scripts required).
 
 ---
 
@@ -153,7 +158,7 @@ flowchart LR
 
 ## Testing & Production Builds
 
-- **Run the Rust test suite (23 unit & integration tests covering HTTP chunking, SQLite resume, crash recovery, media parsing, Native Messaging framing, and 403 CDN auto-recovery):**
+- **Run the Rust test suite (38 unit & integration tests covering HTTP chunking, dynamic work stealing, live speed throttling, concurrency queuing, SQLite resume, media/playlist parsing, Native Messaging framing, SHA-256 verification, and 403 CDN auto-recovery):**
   ```bash
   cargo test --manifest-path src-tauri/Cargo.toml
   ```
@@ -162,12 +167,22 @@ flowchart LR
   pnpm run build
   pnpm --dir extension run build
   ```
-- **Build production desktop bundle & release Native Messaging host:**
-  ```bash
-  pnpm tauri build
-  cargo build --manifest-path src-tauri/Cargo.toml --bin splicedm-host --release
-  ```
-  *(On Windows, re-run `install-native-host.ps1 -Release -ExtensionId <ID>` to point Chrome to the release host binary.)*
+- **Build production desktop installers (`.msi`/`.exe` on Windows, `.dmg` on macOS, `.AppImage`/`.deb` on Linux) & store-ready extension `.zip`:**
+  - **Windows (PowerShell):**
+    ```powershell
+    powershell -ExecutionPolicy Bypass -File .\scripts\fetch-sidecars.ps1
+    powershell -ExecutionPolicy Bypass -File .\scripts\stage-host-sidecar.ps1 -Release
+    pnpm tauri build
+    powershell -ExecutionPolicy Bypass -File .\scripts\package-extension.ps1
+    ```
+  - **macOS / Linux:**
+    ```bash
+    ./scripts/fetch-sidecars.sh
+    ./scripts/stage-host-sidecar.sh release
+    pnpm tauri build
+    ./scripts/package-extension.sh
+    ```
+- **Automated Cross-Platform Releases:** Push a version tag (e.g. `git tag v0.4.0 && git push origin v0.4.0`) to trigger [`.github/workflows/release.yml`](.github/workflows/release.yml), which builds Windows, macOS (Apple Silicon + Intel), and Linux installers plus the browser extension `.zip` as a GitHub Release.
 
 ---
 
@@ -184,11 +199,11 @@ flowchart LR
 
 ## Roadmap
 
-- [x] **Milestone 1:** Single-threaded streaming HTTP downloader & Tauri v2 IPC Channel boilerplate
-- [x] **Milestone 2:** Multi-segment parallel HTTP `Range` chunking (`SeekFrom::Start`) & SQLite resume
-- [x] **Milestone 3:** Bundled `yt-dlp` & `ffmpeg` sidecar integration (YouTube, HLS `.m3u8`, DASH `.mpd`)
-- [x] **Milestone 4:** Manifest V3 browser extension, Native Messaging host & auto-registration scripts
-- [x] **Milestone 5:** Smart CDN Auto-Recovery (`403`/`401`/`410` credential refresh via Native Messaging) & polish
+- [x] **Milestone 1–5:** Parallel HTTP `Range` engine, SQLite crash recovery, `yt-dlp` + `ffmpeg` sidecars, MV3 extension, and `403` CDN auto-recovery
+- [x] **Tier 1 (`v0.2`):** Per-segment backoff retries, system tray, native folder picker, media SQLite history, Open File & SHA-256 verification
+- [x] **Tier 2 (`v0.3`):** Live global speed limiter, concurrency queue, dynamic segment work stealing, writable `yt-dlp` updater & subtitle embedding
+- [x] **Tier 3 (`v0.4`):** IDM-style floating video overlay button, YouTube/media playlists, batch URL import, download scheduler & completion alerts
+- [x] **Tier 4 (`v0.4` Release):** Cross-platform installers (`.msi`/`.exe`/`.dmg`/`.AppImage`/`.deb`), bundled `splicedm-host`, in-app host registration, store-ready extension `.zip`, and GitHub Actions CI/CD
 
 ---
 

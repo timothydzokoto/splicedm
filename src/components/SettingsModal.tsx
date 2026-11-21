@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import { Folder, FolderSearch, Gauge, Loader2, RefreshCw, RotateCcw, X } from "lucide-react";
+import { Folder, FolderSearch, Gauge, Globe, Loader2, RefreshCw, RotateCcw, X } from "lucide-react";
 import { ALL_CATEGORIES, CATEGORY_LABELS } from "./CategoryIcon";
 
 const SEGMENT_OPTIONS = [1, 4, 8, 16] as const;
@@ -55,6 +55,10 @@ export function SettingsModal({
   const [ytdlpUpdating, setYtdlpUpdating] = useState(false);
   const [ytdlpMessage, setYtdlpMessage] = useState<string | null>(null);
   const [ytdlpError, setYtdlpError] = useState<string | null>(null);
+  const [extIdInput, setExtIdInput] = useState("");
+  const [extRegistering, setExtRegistering] = useState(false);
+  const [extMessage, setExtMessage] = useState<string | null>(null);
+  const [extError, setExtError] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -122,6 +126,28 @@ export function SettingsModal({
       setYtdlpError(msg);
     } finally {
       setYtdlpUpdating(false);
+    }
+  }
+
+  async function handleRegisterNativeHost() {
+    const trimmed = extIdInput.trim();
+    if (!trimmed || extRegistering) return;
+    setExtRegistering(true);
+    setExtMessage(null);
+    setExtError(null);
+    try {
+      const summary = await invoke<string>("register_native_host", {
+        extensionId: trimmed,
+      });
+      setExtMessage(summary);
+    } catch (err) {
+      const msg =
+        err && typeof err === "object" && "message" in err
+          ? String((err as { message: unknown }).message)
+          : "Failed to register native messaging host";
+      setExtError(msg);
+    } finally {
+      setExtRegistering(false);
     }
   }
 
@@ -305,6 +331,36 @@ export function SettingsModal({
             </div>
             {ytdlpMessage && <div className="ytdlp-status-msg">{ytdlpMessage}</div>}
             {ytdlpError && <div className="ytdlp-status-err">{ytdlpError}</div>}
+          </div>
+
+          <div className="setting-group">
+            <div className="setting-label-row">
+              <span className="setting-label">Browser Extension Host</span>
+              <span className="setting-hint">Chrome, Edge, Brave, Vivaldi &amp; Firefox</span>
+            </div>
+            <div className="dir-input-row">
+              <div className="dir-input-wrap">
+                <Globe size={14} className="dir-icon" />
+                <input
+                  type="text"
+                  className="text-input"
+                  value={extIdInput}
+                  placeholder="Paste 32-char Extension ID from chrome://extensions"
+                  onChange={(e) => setExtIdInput(e.target.value)}
+                />
+              </div>
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => void handleRegisterNativeHost()}
+                disabled={!extIdInput.trim() || extRegistering}
+              >
+                {extRegistering ? <Loader2 size={14} className="spin" /> : null}
+                <span>{extRegistering ? "Registering..." : "Register Host"}</span>
+              </button>
+            </div>
+            {extMessage && <div className="ytdlp-status-msg">{extMessage}</div>}
+            {extError && <div className="ytdlp-status-err">{extError}</div>}
           </div>
 
           <div className="setting-group">

@@ -1,0 +1,137 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. v0.4.0)"
+        required: true
+        default: "v0.4.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-desktop:
+    name: Build Installer (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows x64 (.msi + .exe)
+            os: windows-latest
+            triple: x86_64-pc-windows-msvc
+            tauri_args: ""
+          - label: macOS Apple Silicon (.dmg)
+            os: macos-latest
+            triple: aarch64-apple-darwin
+            tauri_args: "--target aarch64-apple-darwin"
+          - label: macOS Intel (.dmg)
+            os: macos-latest
+            triple: x86_64-apple-darwin
+            tauri_args: "--target x86_64-apple-darwin"
+          - label: Linux x64 (.AppImage + .deb)
+            os: ubuntu-22.04
+            triple: x86_64-unknown-linux-gnu
+            tauri_args: ""
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.triple }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Linux Tauri dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - name: Install macOS ffmpeg
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Fetch yt-dlp & ffmpeg sidecars (Windows)
+        if: runner.os == 'Windows'
+        run: powershell -ExecutionPolicy Bypass -File scripts/fetch-sidecars.ps1
+
+      - name: Fetch yt-dlp & ffmpeg sidecars (macOS / Linux)
+        if: runner.os != 'Windows'
+        run: |
+          chmod +x scripts/fetch-sidecars.sh scripts/stage-host-sidecar.sh
+          ./scripts/fetch-sidecars.sh "${{ matrix.triple }}"
+
+      - name: Build & stage splicedm-host sidecar (Windows)
+        if: runner.os == 'Windows'
+        run: powershell -ExecutionPolicy Bypass -File scripts/stage-host-sidecar.ps1 -Release -TargetTriple "${{ matrix.triple }}"
+
+      - name: Build & stage splicedm-host sidecar (macOS / Linux)
+        if: runner.os != 'Windows'
+        run: ./scripts/stage-host-sidecar.sh release "${{ matrix.triple }}"
+
+      - name: Build Tauri bundles
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          releaseName: "SpliceDM ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          releaseBody: |
+            ## SpliceDM Desktop & Browser Companion
+
+            ### Included Installers
+            - **Windows (x64):** `.exe` (NSIS) & `.msi` (WiX) — includes bundled `yt-dlp`, `ffmpeg`, and `splicedm-host`
+            - **macOS (Apple Silicon & Intel):** `.dmg`
+            - **Linux (x64):** `.AppImage` & `.deb`
+            - **Browser Companion (Chrome / Edge / Brave / Vivaldi / Firefox):** `splicedm-extension-*.zip`
+
+            ### Quick Setup
+            1. Install & launch **SpliceDM**.
+            2. Unzip `splicedm-extension-*.zip` and load it unpacked in `chrome://extensions` (Developer mode).
+            3. Copy the 32-character Extension ID and paste it into **SpliceDM → Settings → Browser Extension Host → Register Host**.
+          releaseDraft: true
+          prerelease: false
+          args: ${{ matrix.tauri_args }}
+
+  package-extension:
+    name: Package Browser Extension (.zip)
+    needs: build-desktop
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Build & zip extension
+        run: |
+          pnpm --dir extension install --frozen-lockfile
+          chmod +x scripts/package-extension.sh
+          ./scripts/package-extension.sh
+
+      - name: Upload extension archive to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          gh release upload "$TAG" dist-release/splicedm-extension-*.zip --clobber
