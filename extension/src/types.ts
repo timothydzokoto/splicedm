@@ -68,6 +68,13 @@ export interface SniffedStream {
 export type PopupRequest =
   | { type: "getPopupState" }
   | { type: "setInterceptEnabled"; enabled: boolean }
+  | { type: "setVideoOverlayEnabled"; enabled: boolean }
+  | {
+      type: "contentHandoffVideo";
+      pageUrl: string;
+      pageTitle?: string;
+      videoSrc?: string;
+    }
   | {
       type: "handoffUrl";
       url: string;
@@ -80,6 +87,7 @@ export type PopupRequest =
 
 export interface PopupStateResponse {
   interceptEnabled: boolean;
+  videoOverlayEnabled: boolean;
   desktopConnected: boolean;
   recoveryActive: boolean;
   desktopVersion?: string;

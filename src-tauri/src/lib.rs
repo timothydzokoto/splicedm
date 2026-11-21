@@ -32,8 +32,10 @@ use crate::media::{
     detect_stream_url as media_detect_stream_url,
     download_media_stream as engine_download_media_stream,
     get_ytdlp_version as engine_get_ytdlp_version,
-    inspect_media_formats as engine_inspect_media_formats, update_ytdlp as engine_update_ytdlp,
-    MediaDownloadEvent, MediaDownloadRequest, MediaDownloadResult, MediaInfo, StreamKind,
+    inspect_media_formats as engine_inspect_media_formats,
+    inspect_playlist as engine_inspect_playlist, is_playlist_url as media_is_playlist_url,
+    update_ytdlp as engine_update_ytdlp, MediaDownloadEvent, MediaDownloadRequest,
+    MediaDownloadResult, MediaInfo, PlaylistInfo, StreamKind,
 };
 use crate::protocol::{
     HostLaunchConfig, RequestHeaders, BRIDGE_CONFIG_FILENAME, HOST_CONFIG_FILENAME,
@@ -189,6 +191,21 @@ fn get_bridge_status(bridge: State<'_, BridgeServer>) -> BridgeStatus {
 #[tauri::command]
 fn detect_stream_url(url: String) -> Option<StreamKind> {
     media_detect_stream_url(&url)
+}
+
+#[tauri::command]
+fn is_playlist_url(url: String) -> bool {
+    media_is_playlist_url(&url)
+}
+
+#[tauri::command]
+async fn inspect_playlist(
+    app: AppHandle,
+    url: String,
+    headers: Option<RequestHeaders>,
+) -> Result<PlaylistInfo, DownloadError> {
+    let req_headers = headers.unwrap_or_default();
+    engine_inspect_playlist(&app, &url, &req_headers).await
 }
 
 #[tauri::command]
@@ -664,6 +681,8 @@ pub fn run() {
             compute_file_sha256,
             get_bridge_status,
             detect_stream_url,
+            is_playlist_url,
+            inspect_playlist,
             inspect_media_formats,
             download_media_stream,
             list_downloads,

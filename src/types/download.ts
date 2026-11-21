@@ -100,6 +100,33 @@ export interface MediaInfo {
   formats: MediaFormat[];
 }
 
+export interface PlaylistEntry {
+  index: number;
+  id: string;
+  title: string;
+  url: string;
+  durationSecs: number | null;
+  uploader: string | null;
+  thumbnail: string | null;
+}
+
+export interface PlaylistInfo {
+  url: string;
+  title: string;
+  uploader: string | null;
+  entries: PlaylistEntry[];
+}
+
+export type PlaylistQualityPreset = "best" | "1080p" | "720p" | "audio";
+
+export interface ScheduleConfig {
+  enabled: boolean;
+  startTime: string; // "HH:MM"
+  stopEnabled: boolean;
+  stopTime: string; // "HH:MM"
+  deferredUrls: string[];
+}
+
 export type DownloadEvent =
   | {
       event: "queued";

@@ -10,6 +10,7 @@ import type {
 
 const NATIVE_HOST_NAME = "com.splicedm.host";
 const STORAGE_INTERCEPT_KEY = "interceptEnabled";
+const STORAGE_OVERLAY_KEY = "videoOverlayEnabled";
 const RECONNECT_ALARM = "splicedm-reconnect";
 const MAX_STREAMS_PER_TAB = 25;
 const MAX_DOWNLOAD_AGE_MS = 30_000;
@@ -159,6 +160,30 @@ async function isInterceptEnabled(): Promise<boolean> {
   return data[STORAGE_INTERCEPT_KEY] !== false;
 }
 
+async function isVideoOverlayEnabled(): Promise<boolean> {
+  const data = await chrome.storage.local.get(STORAGE_OVERLAY_KEY);
+  return data[STORAGE_OVERLAY_KEY] !== false;
+}
+
+function isKnownVideoSite(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return [
+      "youtube.com",
+      "youtu.be",
+      "vimeo.com",
+      "twitch.tv",
+      "dailymotion.com",
+      "tiktok.com",
+      "soundcloud.com",
+      "bilibili.com",
+      "rumble.com",
+    ].some((d) => host === d || host.endsWith(`.${d}`));
+  } catch {
+    return false;
+  }
+}
+
 async function collectCookiesForUrl(url: string): Promise<string | undefined> {
   try {
     const cookies = await chrome.cookies.getAll({ url });
@@ -177,10 +202,8 @@ function classifyMediaStream(
   const lowerCt = (contentType ?? "").toLowerCase();
 
   if (
-    lowerCt.includes("application/vnd.apple.mpegurl") ||
-    lowerCt.includes("application/x-mpegurl") ||
-    lowerCt.includes("audio/mpegurl") ||
-    /\.m3u8(\?|$|\/)/i.test(lowerUrl)
+    lowerCt.includes("mpegurl") ||
+    /\.m3u8/i.test(lowerUrl)
   ) {
     return "hls";
   }
@@ -307,27 +330,39 @@ async function handleCreatedDownload(item: chrome.downloads.DownloadItem): Promi
 }
 
 // 2. Capture outgoing request headers so sniffed HLS/DASH streams carry real Referer/UA/Cookie.
-chrome.webRequest.onBeforeSendHeaders.addListener(
-  (details) => {
-    if (details.tabId < 0 || !details.requestHeaders) return;
-    const captured: RequestHeaders = {};
-    for (const h of details.requestHeaders) {
-      const name = h.name.toLowerCase();
-      if (name === "referer" && h.value) captured.referer = h.value;
-      if (name === "user-agent" && h.value) captured.userAgent = h.value;
-      if (name === "cookie" && h.value) captured.cookie = h.value;
+const onBeforeSendHeadersListener = (details: chrome.webRequest.WebRequestHeadersDetails) => {
+  if (details.tabId < 0 || !details.requestHeaders) return;
+  const captured: RequestHeaders = {};
+  for (const h of details.requestHeaders) {
+    const name = h.name.toLowerCase();
+    if (name === "referer" && h.value) captured.referer = h.value;
+    if (name === "user-agent" && h.value) captured.userAgent = h.value;
+    if (name === "cookie" && h.value) captured.cookie = h.value;
+  }
+  if (captured.referer || captured.userAgent || captured.cookie) {
+    pendingRequestHeaders.set(details.requestId, captured);
+    if (pendingRequestHeaders.size > 400) {
+      const firstKey = pendingRequestHeaders.keys().next().value;
+      if (firstKey) pendingRequestHeaders.delete(firstKey);
     }
-    if (captured.referer || captured.userAgent || captured.cookie) {
-      pendingRequestHeaders.set(details.requestId, captured);
-      if (pendingRequestHeaders.size > 400) {
-        const firstKey = pendingRequestHeaders.keys().next().value;
-        if (firstKey) pendingRequestHeaders.delete(firstKey);
-      }
-    }
-  },
-  { urls: ["<all_urls>"] },
-  ["requestHeaders"],
-);
+  }
+};
+
+try {
+  // Chrome requires "extraHeaders" to expose Referer and Cookie on iframe media requests.
+  chrome.webRequest.onBeforeSendHeaders.addListener(
+    onBeforeSendHeadersListener,
+    { urls: ["<all_urls>"] },
+    ["requestHeaders", "extraHeaders"],
+  );
+} catch {
+  // Firefox does not support "extraHeaders".
+  chrome.webRequest.onBeforeSendHeaders.addListener(
+    onBeforeSendHeadersListener,
+    { urls: ["<all_urls>"] },
+    ["requestHeaders"],
+  );
+}
 
 // 3. Sniff HLS (.m3u8) and DASH (.mpd) manifests from network responses.
 chrome.webRequest.onHeadersReceived.addListener(
@@ -404,9 +439,9 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   }
 });
 
-// 4. Popup IPC message handler.
-chrome.runtime.onMessage.addListener((message: PopupRequest, _sender, sendResponse) => {
-  void handlePopupMessage(message)
+// 4. Popup & Content-Script IPC message handler.
+chrome.runtime.onMessage.addListener((message: PopupRequest, sender, sendResponse) => {
+  void handlePopupMessage(message, sender)
     .then(sendResponse)
     .catch((err: unknown) => {
       sendResponse({
@@ -418,12 +453,16 @@ chrome.runtime.onMessage.addListener((message: PopupRequest, _sender, sendRespon
   return true;
 });
 
-async function handlePopupMessage(message: PopupRequest): Promise<unknown> {
+async function handlePopupMessage(
+  message: PopupRequest,
+  sender: chrome.runtime.MessageSender,
+): Promise<unknown> {
   switch (message.type) {
     case "getPopupState": {
       ensureRecoverySubscription();
 
       const interceptEnabled = await isInterceptEnabled();
+      const videoOverlayEnabled = await isVideoOverlayEnabled();
       const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
       const activeTabId = activeTab?.id ?? null;
       const streams = activeTabId !== null ? await getTabStreams(activeTabId) : [];
@@ -448,6 +487,7 @@ async function handlePopupMessage(message: PopupRequest): Promise<unknown> {
 
       const state: PopupStateResponse = {
         interceptEnabled,
+        videoOverlayEnabled,
         desktopConnected,
         recoveryActive,
         desktopVersion,
@@ -463,6 +503,58 @@ async function handlePopupMessage(message: PopupRequest): Promise<unknown> {
     case "setInterceptEnabled": {
       await chrome.storage.local.set({ [STORAGE_INTERCEPT_KEY]: message.enabled });
       return { ok: true };
+    }
+
+    case "setVideoOverlayEnabled": {
+      await chrome.storage.local.set({ [STORAGE_OVERLAY_KEY]: message.enabled });
+      return { ok: true };
+    }
+
+    case "contentHandoffVideo": {
+      ensureRecoverySubscription();
+      const tabId = sender.tab?.id;
+      const tabUrl = sender.tab?.url ?? message.pageUrl;
+      const tabTitle = sender.tab?.title ?? message.pageTitle;
+
+      // Prefer a sniffed HLS/DASH stream on this tab (essential for iframe players like hdtoday),
+      // unless the top-level page is a first-class yt-dlp platform like YouTube.
+      if (tabId !== undefined && !isKnownVideoSite(tabUrl)) {
+        const streams = await getTabStreams(tabId);
+        const preferred =
+          streams.find((s) => /master|playlist|index/i.test(s.url)) ?? streams[0];
+        if (preferred) {
+          return sendNative({
+            type: "handoffDownload",
+            url: preferred.url,
+            headers: preferred.headers,
+            tabUrl: preferred.tabUrl ?? tabUrl,
+            tabTitle: preferred.tabTitle ?? tabTitle,
+            isMediaStream: true,
+          });
+        }
+      }
+
+      const targetUrl = isKnownVideoSite(tabUrl)
+        ? tabUrl
+        : message.videoSrc || tabUrl || message.pageUrl;
+      const cookie = await collectCookiesForUrl(targetUrl);
+      const isDirectFile =
+        !isKnownVideoSite(targetUrl) &&
+        Boolean(message.videoSrc && targetUrl === message.videoSrc) &&
+        !/\.(m3u8|mpd)(\?|$)/i.test(targetUrl);
+
+      return sendNative({
+        type: "handoffDownload",
+        url: targetUrl,
+        headers: {
+          cookie,
+          userAgent: navigator.userAgent,
+          referer: message.pageUrl || tabUrl,
+        },
+        tabUrl,
+        tabTitle,
+        isMediaStream: !isDirectFile,
+      });
     }
 
     case "handoffUrl": {

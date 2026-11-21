@@ -3,6 +3,7 @@ import type { NativeResponse, PopupRequest, PopupStateResponse, SniffedStream } 
 const statusBadge = document.getElementById("status-badge") as HTMLSpanElement;
 const nativeErrorEl = document.getElementById("native-error") as HTMLDivElement;
 const interceptToggle = document.getElementById("intercept-toggle") as HTMLInputElement;
+const overlayToggle = document.getElementById("overlay-toggle") as HTMLInputElement;
 const sendTabBtn = document.getElementById("send-tab-btn") as HTMLButtonElement;
 const clearStreamsBtn = document.getElementById("clear-streams-btn") as HTMLButtonElement;
 const streamsList = document.getElementById("streams-list") as HTMLDivElement;
@@ -91,6 +92,7 @@ async function refresh(): Promise<void> {
   currentState = state;
 
   interceptToggle.checked = state.interceptEnabled;
+  overlayToggle.checked = state.videoOverlayEnabled;
 
   if (state.desktopConnected) {
     statusBadge.textContent = state.recoveryActive
@@ -125,6 +127,18 @@ interceptToggle.addEventListener("change", async () => {
     interceptToggle.checked
       ? "Browser download interception enabled."
       : "Browser download interception paused.",
+  );
+});
+
+overlayToggle.addEventListener("change", async () => {
+  await sendToBackground({
+    type: "setVideoOverlayEnabled",
+    enabled: overlayToggle.checked,
+  });
+  showFeedback(
+    overlayToggle.checked
+      ? "Floating video download button enabled."
+      : "Floating video download button hidden.",
   );
 });
 

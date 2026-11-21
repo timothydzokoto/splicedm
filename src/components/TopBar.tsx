@@ -1,6 +1,9 @@
 import type { FormEvent, RefObject } from "react";
 import {
+  Clock,
   Download,
+  ListPlus,
+  ListVideo,
   Loader2,
   Moon,
   Pause,
@@ -31,9 +34,15 @@ interface TopBarProps {
   onUrlChange: (val: string) => void;
   urlInputRef: RefObject<HTMLInputElement | null>;
   detectedStream: StreamKind | null;
+  isPlaylist: boolean;
   inspecting: boolean;
   onSubmit: (e: FormEvent) => void;
   onForceInspect: () => void;
+  onInspectPlaylist: () => void;
+  onOpenBatchImport: () => void;
+  onOpenScheduler: () => void;
+  scheduleActive: boolean;
+  scheduledCount: number;
   searchQuery: string;
   onSearchChange: (val: string) => void;
   canPauseAll: boolean;
@@ -50,9 +59,15 @@ export function TopBar({
   onUrlChange,
   urlInputRef,
   detectedStream,
+  isPlaylist,
   inspecting,
   onSubmit,
   onForceInspect,
+  onInspectPlaylist,
+  onOpenBatchImport,
+  onOpenScheduler,
+  scheduleActive,
+  scheduledCount,
   searchQuery,
   onSearchChange,
   canPauseAll,
@@ -71,16 +86,23 @@ export function TopBar({
             ref={urlInputRef}
             type="url"
             className="url-input"
-            placeholder="Paste a file URL, YouTube link, HLS (.m3u8), or DASH (.mpd)..."
+            placeholder="Paste a file URL, YouTube video/playlist, HLS (.m3u8), or DASH (.mpd)..."
             value={url}
             onChange={(e) => onUrlChange(e.target.value)}
             required
           />
-          {detectedStream && (
+          {isPlaylist ? (
             <span className="url-stream-chip">
-              <Sparkles size={11} />
-              {streamKindLabel(detectedStream)}
+              <ListVideo size={11} />
+              Playlist
             </span>
+          ) : (
+            detectedStream && (
+              <span className="url-stream-chip">
+                <Sparkles size={11} />
+                {streamKindLabel(detectedStream)}
+              </span>
+            )
           )}
           {url && (
             <button
@@ -104,6 +126,11 @@ export function TopBar({
               <Loader2 size={15} className="spin" />
               <span>Inspecting</span>
             </>
+          ) : isPlaylist ? (
+            <>
+              <ListVideo size={15} />
+              <span>Open Playlist</span>
+            </>
           ) : detectedStream ? (
             <>
               <Sparkles size={15} />
@@ -117,7 +144,19 @@ export function TopBar({
           )}
         </button>
 
-        {!detectedStream && url.trim() && (
+        {isPlaylist && url.trim() && (
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={onForceInspect}
+            disabled={inspecting}
+            title="Inspect only this single video instead of the full playlist"
+          >
+            <Sparkles size={15} />
+          </button>
+        )}
+
+        {!detectedStream && !isPlaylist && url.trim() && (
           <button
             type="button"
             className="icon-btn"
@@ -126,6 +165,18 @@ export function TopBar({
             title="Inspect URL as media stream via yt-dlp"
           >
             <Sparkles size={15} />
+          </button>
+        )}
+
+        {detectedStream && !isPlaylist && url.trim() && (
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={onInspectPlaylist}
+            disabled={inspecting}
+            title="Inspect as playlist via yt-dlp"
+          >
+            <ListVideo size={15} />
           </button>
         )}
       </form>
@@ -151,6 +202,29 @@ export function TopBar({
             </button>
           )}
         </div>
+
+        <button
+          type="button"
+          className="icon-btn"
+          onClick={onOpenBatchImport}
+          title="Batch URL Import (.txt or multi-line list)"
+        >
+          <ListPlus size={15} />
+        </button>
+
+        <button
+          type="button"
+          className={`icon-btn ${scheduleActive || scheduledCount > 0 ? "icon-btn-armed" : ""}`}
+          onClick={onOpenScheduler}
+          title={
+            scheduleActive
+              ? `Scheduler armed (${scheduledCount} deferred)`
+              : "Download Scheduler & Alerts"
+          }
+        >
+          <Clock size={15} />
+          {scheduledCount > 0 && <span className="icon-badge">{scheduledCount}</span>}
+        </button>
 
         <button
           type="button"

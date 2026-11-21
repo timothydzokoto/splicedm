@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { ArrowDownToLine, FolderCheck, Globe, Sparkles, Trash2 } from "lucide-react";
+import { ArrowDownToLine, CheckCircle2, FolderCheck, Globe, Sparkles, Trash2 } from "lucide-react";
+import { BatchImportModal } from "./components/BatchImportModal";
 import { CATEGORY_LABELS } from "./components/CategoryIcon";
 import { DownloadRow } from "./components/DownloadRow";
 import { MediaFormatModal } from "./components/MediaFormatModal";
+import { PlaylistModal } from "./components/PlaylistModal";
+import { SchedulerModal } from "./components/SchedulerModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar, type NavFilter } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
@@ -20,9 +23,14 @@ import type {
   MediaDownloadEvent,
   MediaDownloadResult,
   MediaInfo,
+  PlaylistEntry,
+  PlaylistInfo,
+  PlaylistQualityPreset,
   RequestHeaders,
+  ScheduleConfig,
   StreamKind,
 } from "./types/download";
+import { playCompletionChime, sendDesktopNotification } from "./utils/notify";
 import "./App.css";
 
 const ORGANIZE_STORAGE_KEY = "splicedm.organizeByCategory";
@@ -31,6 +39,16 @@ const THEME_STORAGE_KEY = "splicedm.theme";
 const SPEED_LIMIT_STORAGE_KEY = "splicedm.speedLimitBps";
 const MAX_CONCURRENT_STORAGE_KEY = "splicedm.maxConcurrent";
 const EMBED_SUBTITLES_STORAGE_KEY = "splicedm.embedSubtitles";
+const SCHEDULE_STORAGE_KEY = "splicedm.schedule";
+const NOTIFY_STORAGE_KEY = "splicedm.notify";
+
+const DEFAULT_SCHEDULE: ScheduleConfig = {
+  enabled: false,
+  startTime: "01:00",
+  stopEnabled: false,
+  stopTime: "07:00",
+  deferredUrls: [],
+};
 
 function extractErrorMessage(err: unknown): string {
   if (typeof err === "string") return err;
@@ -123,19 +141,51 @@ export default function App() {
       return false;
     }
   });
+  const [notifyEnabled, setNotifyEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(NOTIFY_STORAGE_KEY) !== "false";
+    } catch {
+      return true;
+    }
+  });
+  const [schedule, setSchedule] = useState<ScheduleConfig>(() => {
+    try {
+      const raw = localStorage.getItem(SCHEDULE_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<ScheduleConfig>;
+        return {
+          enabled: Boolean(parsed.enabled),
+          startTime: typeof parsed.startTime === "string" ? parsed.startTime : "01:00",
+          stopEnabled: Boolean(parsed.stopEnabled),
+          stopTime: typeof parsed.stopTime === "string" ? parsed.stopTime : "07:00",
+          deferredUrls: Array.isArray(parsed.deferredUrls)
+            ? parsed.deferredUrls.filter((u): u is string => typeof u === "string")
+            : [],
+        };
+      }
+    } catch {
+      // Ignore malformed saved schedule.
+    }
+    return DEFAULT_SCHEDULE;
+  });
 
   const [nav, setNav] = useState<NavFilter>({ kind: "status", value: "all" });
   const [searchQuery, setSearchQuery] = useState("");
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [batchModalOpen, setBatchModalOpen] = useState(false);
+  const [schedulerOpen, setSchedulerOpen] = useState(false);
 
   const [downloads, setDownloads] = useState<DownloadItemState[]>([]);
   const [formError, setFormError] = useState<string | null>(null);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [bridgeStatus, setBridgeStatus] = useState<BridgeStatus | null>(null);
 
   const [detectedStream, setDetectedStream] = useState<StreamKind | null>(null);
+  const [isPlaylist, setIsPlaylist] = useState(false);
   const [inspecting, setInspecting] = useState(false);
   const [mediaInfo, setMediaInfo] = useState<MediaInfo | null>(null);
+  const [playlistInfo, setPlaylistInfo] = useState<PlaylistInfo | null>(null);
   const [mediaHeaders, setMediaHeaders] = useState<RequestHeaders | null>(null);
   const [selectedFormatId, setSelectedFormatId] = useState<string>("");
 
@@ -143,9 +193,14 @@ export default function App() {
   const outputDirRef = useRef(outputDir);
   const segmentCountRef = useRef(segmentCount);
   const organizeRef = useRef(organizeByCategory);
+  const notifyRef = useRef(notifyEnabled);
+  const toastTimerRef = useRef<number | null>(null);
+  const lastStartFiredRef = useRef<string>("");
+  const lastStopFiredRef = useRef<string>("");
   outputDirRef.current = outputDir;
   segmentCountRef.current = segmentCount;
   organizeRef.current = organizeByCategory;
+  notifyRef.current = notifyEnabled;
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -204,6 +259,37 @@ export default function App() {
       // Ignore storage errors.
     }
   }
+
+  function handleToggleNotify(checked: boolean) {
+    setNotifyEnabled(checked);
+    try {
+      localStorage.setItem(NOTIFY_STORAGE_KEY, String(checked));
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
+  const updateSchedule = useCallback((next: ScheduleConfig) => {
+    setSchedule(next);
+    try {
+      localStorage.setItem(SCHEDULE_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage errors.
+    }
+  }, []);
+
+  const notifyDownloadCompleted = useCallback((fileName: string) => {
+    if (!notifyRef.current) return;
+    playCompletionChime();
+    sendDesktopNotification("Download Complete — SpliceDM", fileName);
+    setToastMessage(`Completed: ${fileName}`);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastMessage(null);
+    }, 4500);
+  }, []);
 
   const upsertDownload = useCallback(
     (id: string, updater: (prev: DownloadItemState | undefined) => DownloadItemState) => {
@@ -578,6 +664,7 @@ export default function App() {
           status: "completed",
           errorMessage: null,
         }));
+        notifyDownloadCompleted(result.fileName);
       } catch (err) {
         const payload = err as Partial<DownloadErrorPayload>;
         if (payload?.code === "PAUSED") {
@@ -603,7 +690,37 @@ export default function App() {
         }
       }
     },
-    [attachHttpEventChannel, upsertDownload],
+    [attachHttpEventChannel, notifyDownloadCompleted, upsertDownload],
+  );
+
+  const handleInspectPlaylist = useCallback(
+    async (targetUrl?: string, headers?: RequestHeaders | null) => {
+      const trimmed = (targetUrl ?? url).trim();
+      if (!trimmed) return;
+
+      setFormError(null);
+      setInspecting(true);
+      setPlaylistInfo(null);
+      setMediaInfo(null);
+      setMediaHeaders(headers ?? null);
+
+      try {
+        const info = await invoke<PlaylistInfo>("inspect_playlist", {
+          url: trimmed,
+          headers: headers ?? null,
+        });
+        if (info.entries.length === 0) {
+          setFormError("No downloadable entries found in that playlist.");
+        } else {
+          setPlaylistInfo(info);
+        }
+      } catch (err) {
+        setFormError(extractErrorMessage(err));
+      } finally {
+        setInspecting(false);
+      }
+    },
+    [url],
   );
 
   const handleInspectMedia = useCallback(
@@ -698,7 +815,10 @@ export default function App() {
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === "Escape") {
         setSettingsOpen(false);
+        setBatchModalOpen(false);
+        setSchedulerOpen(false);
         setMediaInfo(null);
+        setPlaylistInfo(null);
       }
     }
 
@@ -714,110 +834,206 @@ export default function App() {
     const trimmed = url.trim();
     if (!trimmed) {
       setDetectedStream(null);
+      setIsPlaylist(false);
       return;
     }
 
     let cancelled = false;
-    invoke<StreamKind | null>("detect_stream_url", { url: trimmed })
-      .then((kind) => {
-        if (!cancelled) setDetectedStream(kind);
-      })
-      .catch(() => {
-        if (!cancelled) setDetectedStream(null);
-      });
+    Promise.all([
+      invoke<StreamKind | null>("detect_stream_url", { url: trimmed }).catch(() => null),
+      invoke<boolean>("is_playlist_url", { url: trimmed }).catch(() => false),
+    ]).then(([kind, playlist]) => {
+      if (!cancelled) {
+        setDetectedStream(kind);
+        setIsPlaylist(playlist);
+      }
+    });
 
     return () => {
       cancelled = true;
     };
   }, [url]);
 
+  const dispatchMediaStream = useCallback(
+    async (params: {
+      url: string;
+      title: string;
+      formatId: string;
+      needsAudioMerge: boolean;
+      preferredExt: string | null;
+      headers: RequestHeaders | null;
+      isAudioOnly: boolean;
+      embedSubs: boolean;
+      estimatedBytes?: number | null;
+    }) => {
+      const initialCategory: FileCategory = params.isAudioOnly ? "audio" : "video";
+      const downloadId = crypto.randomUUID();
+      const onEvent = attachMediaEventChannel(downloadId);
+
+      upsertDownload(downloadId, () => ({
+        id: downloadId,
+        kind: "media",
+        category: initialCategory,
+        url: params.url,
+        fileName: params.title,
+        outputPath: null,
+        totalBytes: params.estimatedBytes ?? null,
+        bytesDownloaded: 0,
+        speedBps: 0,
+        elapsedMs: null,
+        supportsRanges: false,
+        segmentCount: 1,
+        segments: [],
+        stageLabel: "Starting yt-dlp...",
+        status: "connecting",
+        errorMessage: null,
+      }));
+
+      try {
+        const result = await invoke<MediaDownloadResult>("download_media_stream", {
+          url: params.url,
+          outputDir: outputDirRef.current.trim() || null,
+          downloadId,
+          formatId: params.formatId,
+          audioFormatId: null,
+          needsAudioMerge: params.needsAudioMerge,
+          title: params.title,
+          preferredExt: params.preferredExt,
+          headers: params.headers,
+          isAudioOnly: params.isAudioOnly,
+          organizeByCategory: organizeRef.current,
+          embedSubtitles: !params.isAudioOnly && params.embedSubs,
+          onEvent,
+        });
+
+        upsertDownload(downloadId, (prev) => ({
+          ...(prev as DownloadItemState),
+          fileName: result.fileName,
+          outputPath: result.outputPath,
+          category: result.category,
+          bytesDownloaded: result.bytesDownloaded,
+          totalBytes: result.bytesDownloaded,
+          elapsedMs: result.elapsedMs,
+          speedBps: 0,
+          stageLabel: result.mergedWithFfmpeg ? "yt-dlp + ffmpeg" : "yt-dlp",
+          status: "completed",
+          errorMessage: null,
+        }));
+        notifyDownloadCompleted(result.fileName);
+      } catch (err) {
+        const payload = err as Partial<DownloadErrorPayload>;
+        if (payload?.code === "CANCELLED") {
+          upsertDownload(downloadId, (prev) => ({
+            ...(prev as DownloadItemState),
+            speedBps: 0,
+            status: "cancelled",
+          }));
+        } else {
+          upsertDownload(downloadId, (prev) => ({
+            ...(prev as DownloadItemState),
+            speedBps: 0,
+            status: "failed",
+            errorMessage: extractErrorMessage(err),
+          }));
+        }
+      }
+    },
+    [attachMediaEventChannel, notifyDownloadCompleted, upsertDownload],
+  );
+
   async function handleStartMediaDownload() {
     if (!mediaInfo) return;
 
     const chosen = mediaInfo.formats.find((f) => f.formatId === selectedFormatId);
     const isAudioOnly = Boolean(chosen && !chosen.hasVideo && chosen.hasAudio);
-    const initialCategory: FileCategory = isAudioOnly ? "audio" : "video";
-    const downloadId = crypto.randomUUID();
-    const onEvent = attachMediaEventChannel(downloadId);
-
-    upsertDownload(downloadId, () => ({
-      id: downloadId,
-      kind: "media",
-      category: initialCategory,
-      url: mediaInfo.url,
-      fileName: mediaInfo.title,
-      outputPath: null,
-      totalBytes: chosen?.filesizeApprox ?? null,
-      bytesDownloaded: 0,
-      speedBps: 0,
-      elapsedMs: null,
-      supportsRanges: false,
-      segmentCount: 1,
-      segments: [],
-      stageLabel: "Starting yt-dlp...",
-      status: "connecting",
-      errorMessage: null,
-    }));
-
     const targetInfo = mediaInfo;
     const targetHeaders = mediaHeaders;
     setMediaInfo(null);
     setMediaHeaders(null);
     setUrl("");
 
-    try {
-      const result = await invoke<MediaDownloadResult>("download_media_stream", {
-        url: targetInfo.url,
-        outputDir: outputDir.trim() || null,
-        downloadId,
-        formatId: chosen?.formatId ?? "best",
-        audioFormatId: null,
-        needsAudioMerge: chosen?.needsAudioMerge ?? false,
-        title: targetInfo.title,
-        preferredExt: chosen?.ext ?? null,
+    await dispatchMediaStream({
+      url: targetInfo.url,
+      title: targetInfo.title,
+      formatId: chosen?.formatId ?? "best",
+      needsAudioMerge: chosen?.needsAudioMerge ?? false,
+      preferredExt: chosen?.ext ?? null,
+      headers: targetHeaders,
+      isAudioOnly,
+      embedSubs: embedSubtitles,
+      estimatedBytes: chosen?.filesizeApprox ?? null,
+    });
+  }
+
+  function handleQueuePlaylistEntries(
+    entries: PlaylistEntry[],
+    quality: PlaylistQualityPreset,
+  ) {
+    const targetHeaders = mediaHeaders;
+    setPlaylistInfo(null);
+    setMediaHeaders(null);
+    setUrl("");
+
+    const formatId =
+      quality === "audio"
+        ? "bestaudio[ext=m4a]/bestaudio"
+        : quality === "1080p"
+          ? "bestvideo[height<=1080][ext=mp4]/bestvideo[height<=1080]/bestvideo"
+          : quality === "720p"
+            ? "bestvideo[height<=720][ext=mp4]/bestvideo[height<=720]/bestvideo"
+            : "bestvideo";
+    const isAudioOnly = quality === "audio";
+    const needsAudioMerge = !isAudioOnly;
+    const preferredExt = isAudioOnly ? "m4a" : "mp4";
+
+    for (const entry of entries) {
+      void dispatchMediaStream({
+        url: entry.url,
+        title: `${String(entry.index).padStart(2, "0")} - ${entry.title}`,
+        formatId,
+        needsAudioMerge,
+        preferredExt,
         headers: targetHeaders,
         isAudioOnly,
-        organizeByCategory,
-        embedSubtitles: !isAudioOnly && embedSubtitles,
-        onEvent,
+        embedSubs: embedSubtitles,
       });
-
-      upsertDownload(downloadId, (prev) => ({
-        ...(prev as DownloadItemState),
-        fileName: result.fileName,
-        outputPath: result.outputPath,
-        category: result.category,
-        bytesDownloaded: result.bytesDownloaded,
-        totalBytes: result.bytesDownloaded,
-        elapsedMs: result.elapsedMs,
-        speedBps: 0,
-        stageLabel: result.mergedWithFfmpeg ? "yt-dlp + ffmpeg" : "yt-dlp",
-        status: "completed",
-        errorMessage: null,
-      }));
-    } catch (err) {
-      const payload = err as Partial<DownloadErrorPayload>;
-      if (payload?.code === "CANCELLED") {
-        upsertDownload(downloadId, (prev) => ({
-          ...(prev as DownloadItemState),
-          speedBps: 0,
-          status: "cancelled",
-        }));
-      } else {
-        upsertDownload(downloadId, (prev) => ({
-          ...(prev as DownloadItemState),
-          speedBps: 0,
-          status: "failed",
-          errorMessage: extractErrorMessage(err),
-        }));
-      }
     }
   }
+
+  const dispatchBatchUrls = useCallback(
+    async (urls: string[]) => {
+      for (const targetUrl of urls) {
+        const streamKind = await invoke<StreamKind | null>("detect_stream_url", {
+          url: targetUrl,
+        }).catch(() => null);
+        if (streamKind) {
+          void dispatchMediaStream({
+            url: targetUrl,
+            title: targetUrl,
+            formatId: "best",
+            needsAudioMerge: false,
+            preferredExt: "mp4",
+            headers: null,
+            isAudioOnly: false,
+            embedSubs: embedSubtitles,
+          });
+        } else {
+          void triggerHttpDownload(targetUrl);
+        }
+      }
+    },
+    [dispatchMediaStream, embedSubtitles, triggerHttpDownload],
+  );
 
   async function handleFormSubmit(e: FormEvent) {
     e.preventDefault();
     const trimmedUrl = url.trim();
     if (!trimmedUrl) return;
+
+    if (isPlaylist) {
+      await handleInspectPlaylist(trimmedUrl);
+      return;
+    }
 
     if (detectedStream) {
       await handleInspectMedia(trimmedUrl);
@@ -930,7 +1146,7 @@ export default function App() {
     }
   }
 
-  function handlePauseAll() {
+  const handlePauseAll = useCallback(() => {
     downloads
       .filter(
         (d) =>
@@ -941,9 +1157,9 @@ export default function App() {
       .forEach((d) => {
         void handlePause(d.id);
       });
-  }
+  }, [downloads]);
 
-  function handleResumeAll() {
+  const handleResumeAll = useCallback(() => {
     downloads
       .filter(
         (d) =>
@@ -955,7 +1171,46 @@ export default function App() {
       .forEach((d) => {
         void handleResume(d.id);
       });
-  }
+  }, [downloads]);
+
+  const runDeferredScheduleQueue = useCallback(() => {
+    const urls = schedule.deferredUrls;
+    if (urls.length > 0) {
+      updateSchedule({ ...schedule, deferredUrls: [] });
+      void dispatchBatchUrls(urls);
+    }
+  }, [dispatchBatchUrls, schedule, updateSchedule]);
+
+  // Scheduler clock: checks every 10 seconds for start/stop window triggers.
+  useEffect(() => {
+    if (!schedule.enabled) return;
+
+    const tick = () => {
+      const now = new Date();
+      const hh = String(now.getHours()).padStart(2, "0");
+      const mm = String(now.getMinutes()).padStart(2, "0");
+      const currentHm = `${hh}:${mm}`;
+      const dayMinuteKey = `${now.toDateString()}-${currentHm}`;
+
+      if (currentHm === schedule.startTime && lastStartFiredRef.current !== dayMinuteKey) {
+        lastStartFiredRef.current = dayMinuteKey;
+        runDeferredScheduleQueue();
+        handleResumeAll();
+      }
+
+      if (
+        schedule.stopEnabled &&
+        currentHm === schedule.stopTime &&
+        lastStopFiredRef.current !== dayMinuteKey
+      ) {
+        lastStopFiredRef.current = dayMinuteKey;
+        handlePauseAll();
+      }
+    };
+
+    const interval = window.setInterval(tick, 10_000);
+    return () => window.clearInterval(interval);
+  }, [handlePauseAll, handleResumeAll, runDeferredScheduleQueue, schedule]);
 
   function toggleExpand(id: string) {
     setExpandedIds((prev) => {
@@ -1079,9 +1334,15 @@ export default function App() {
           onUrlChange={setUrl}
           urlInputRef={urlInputRef}
           detectedStream={detectedStream}
+          isPlaylist={isPlaylist}
           inspecting={inspecting}
           onSubmit={handleFormSubmit}
           onForceInspect={() => void handleInspectMedia()}
+          onInspectPlaylist={() => void handleInspectPlaylist()}
+          onOpenBatchImport={() => setBatchModalOpen(true)}
+          onOpenScheduler={() => setSchedulerOpen(true)}
+          scheduleActive={schedule.enabled}
+          scheduledCount={schedule.deferredUrls.length}
           searchQuery={searchQuery}
           onSearchChange={setSearchQuery}
           canPauseAll={stats.canPauseAll}
@@ -1094,6 +1355,12 @@ export default function App() {
         />
 
         <main className="workspace-content">
+          {toastMessage && (
+            <div className="banner-toast" role="status">
+              <CheckCircle2 size={14} />
+              <span>{toastMessage}</span>
+            </div>
+          )}
           {formError && (
             <div className="banner-error" role="alert">
               <span>{formError}</span>
@@ -1195,6 +1462,51 @@ export default function App() {
             setMediaInfo(null);
             setMediaHeaders(null);
           }}
+        />
+      )}
+
+      {playlistInfo && (
+        <PlaylistModal
+          playlist={playlistInfo}
+          embedSubtitles={embedSubtitles}
+          onToggleEmbedSubtitles={handleToggleEmbedSubtitles}
+          onConfirm={handleQueuePlaylistEntries}
+          onClose={() => {
+            setPlaylistInfo(null);
+            setMediaHeaders(null);
+          }}
+        />
+      )}
+
+      {batchModalOpen && (
+        <BatchImportModal
+          scheduleEnabled={schedule.enabled}
+          scheduleStartTime={schedule.startTime}
+          onQueueNow={(urls) => {
+            setBatchModalOpen(false);
+            void dispatchBatchUrls(urls);
+          }}
+          onQueueScheduled={(urls) => {
+            const merged = Array.from(new Set([...schedule.deferredUrls, ...urls]));
+            updateSchedule({ ...schedule, deferredUrls: merged });
+            setBatchModalOpen(false);
+            setSchedulerOpen(true);
+          }}
+          onClose={() => setBatchModalOpen(false)}
+        />
+      )}
+
+      {schedulerOpen && (
+        <SchedulerModal
+          schedule={schedule}
+          onChangeSchedule={updateSchedule}
+          notifyEnabled={notifyEnabled}
+          onToggleNotify={handleToggleNotify}
+          onRunDeferredNow={() => {
+            runDeferredScheduleQueue();
+            setSchedulerOpen(false);
+          }}
+          onClose={() => setSchedulerOpen(false)}
         />
       )}
 

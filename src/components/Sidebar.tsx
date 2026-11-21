@@ -48,7 +48,7 @@ export function Sidebar({
         </div>
         <div className="brand-text">
           <span className="brand-name">SpliceDM</span>
-          <span className="brand-version">v0.3</span>
+          <span className="brand-version">v0.4</span>
         </div>
       </div>
 
