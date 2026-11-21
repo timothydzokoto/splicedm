@@ -25,6 +25,14 @@ if ($Release) {
     $cargoArgs += "--release"
 }
 
+$binDir = Join-Path $repoRoot "src-tauri\binaries"
+New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+$destBin = Join-Path $binDir "splicedm-native-host-$TargetTriple.exe"
+if (-not (Test-Path $destBin)) {
+    # Create an empty placeholder so tauri-build's externalBin check succeeds on clean checkouts.
+    New-Item -ItemType File -Path $destBin -Force | Out-Null
+}
+
 Write-Host "Building splicedm-host ($profileDir)..."
 & cargo @cargoArgs
 if ($LASTEXITCODE -ne 0) {
@@ -32,9 +40,5 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 $srcBin = Join-Path $repoRoot "src-tauri\target\$profileDir\splicedm-host.exe"
-$binDir = Join-Path $repoRoot "src-tauri\binaries"
-New-Item -ItemType Directory -Force -Path $binDir | Out-Null
-
-$destBin = Join-Path $binDir "splicedm-native-host-$TargetTriple.exe"
 Copy-Item -Path $srcBin -Destination $destBin -Force
 Write-Host "Staged Native Messaging host sidecar: $destBin" -ForegroundColor Green
