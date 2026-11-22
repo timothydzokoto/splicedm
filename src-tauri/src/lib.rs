@@ -284,6 +284,43 @@ fn register_native_host(app: AppHandle, extension_id: String) -> Result<String, 
 }
 
 #[tauri::command]
+fn open_external_url(url: String) -> Result<(), DownloadError> {
+    let trimmed = url.trim();
+    let parsed = url::Url::parse(trimmed).map_err(|err| DownloadError::InvalidUrl {
+        url: trimmed.to_owned(),
+        reason: err.to_string(),
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(DownloadError::UnsupportedScheme {
+            scheme: parsed.scheme().to_owned(),
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(parsed.as_str())
+            .spawn()?;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(parsed.as_str())
+            .spawn()?;
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(parsed.as_str())
+            .spawn()?;
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
 fn open_file(path: String) -> Result<(), DownloadError> {
     let target = PathBuf::from(path.trim());
     if !target.exists() {
@@ -879,6 +916,7 @@ pub fn run() {
             get_ytdlp_version,
             update_ytdlp,
             register_native_host,
+            open_external_url,
             open_file,
             reveal_in_folder,
             compute_file_sha256,

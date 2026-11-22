@@ -1,9 +1,28 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type DragEvent,
+  type FormEvent,
+} from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { ArrowDownToLine, CheckCircle2, FolderCheck, Globe, Sparkles, Trash2 } from "lucide-react";
-import { BatchImportModal } from "./components/BatchImportModal";
+import {
+  ArrowDownToLine,
+  CheckCircle2,
+  FolderCheck,
+  Globe,
+  Search,
+  Sparkles,
+  Trash2,
+  X,
+} from "lucide-react";
+import { AboutModal } from "./components/AboutModal";
+import { BatchImportModal, extractUrlsFromText } from "./components/BatchImportModal";
 import { CATEGORY_LABELS } from "./components/CategoryIcon";
+import { ContextMenu } from "./components/ContextMenu";
 import { DownloadRow } from "./components/DownloadRow";
 import { MediaFormatModal } from "./components/MediaFormatModal";
 import { PlaylistModal } from "./components/PlaylistModal";
@@ -173,10 +192,18 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState("");
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [aboutOpen, setAboutOpen] = useState(false);
   const [batchModalOpen, setBatchModalOpen] = useState(false);
   const [schedulerOpen, setSchedulerOpen] = useState(false);
 
   const [downloads, setDownloads] = useState<DownloadItemState[]>([]);
+  const [speedHistory, setSpeedHistory] = useState<number[]>(() => Array(28).fill(0));
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    itemId: string;
+  } | null>(null);
+  const [isDragOver, setIsDragOver] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [bridgeStatus, setBridgeStatus] = useState<BridgeStatus | null>(null);
@@ -195,6 +222,8 @@ export default function App() {
   const organizeRef = useRef(organizeByCategory);
   const notifyRef = useRef(notifyEnabled);
   const toastTimerRef = useRef<number | null>(null);
+  const dragDepthRef = useRef(0);
+  const aggregateSpeedRef = useRef(0);
   const lastStartFiredRef = useRef<string>("");
   const lastStopFiredRef = useRef<string>("");
   outputDirRef.current = outputDir;
@@ -278,18 +307,37 @@ export default function App() {
     }
   }, []);
 
-  const notifyDownloadCompleted = useCallback((fileName: string) => {
-    if (!notifyRef.current) return;
-    playCompletionChime();
-    sendDesktopNotification("Download Complete — SpliceDM", fileName);
-    setToastMessage(`Completed: ${fileName}`);
+  const showToast = useCallback((message: string) => {
+    setToastMessage(message);
     if (toastTimerRef.current !== null) {
       window.clearTimeout(toastTimerRef.current);
     }
     toastTimerRef.current = window.setTimeout(() => {
       setToastMessage(null);
-    }, 4500);
+    }, 4000);
   }, []);
+
+  const notifyDownloadCompleted = useCallback(
+    (fileName: string) => {
+      if (!notifyRef.current) return;
+      playCompletionChime();
+      sendDesktopNotification("Download Complete — SpliceDM", fileName);
+      showToast(`Completed: ${fileName}`);
+    },
+    [showToast],
+  );
+
+  const copyTextWithToast = useCallback(
+    async (text: string, label: string) => {
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast(`${label} copied to clipboard`);
+      } catch {
+        setFormError("Clipboard access denied.");
+      }
+    },
+    [showToast],
+  );
 
   const upsertDownload = useCallback(
     (id: string, updater: (prev: DownloadItemState | undefined) => DownloadItemState) => {
@@ -815,8 +863,10 @@ export default function App() {
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === "Escape") {
         setSettingsOpen(false);
+        setAboutOpen(false);
         setBatchModalOpen(false);
         setSchedulerOpen(false);
+        setContextMenu(null);
         setMediaInfo(null);
         setPlaylistInfo(null);
       }
@@ -1212,6 +1262,74 @@ export default function App() {
     return () => window.clearInterval(interval);
   }, [handlePauseAll, handleResumeAll, runDeferredScheduleQueue, schedule]);
 
+  // Rolling 1-second speed sampler for the sidebar throughput sparkline.
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      const currentSpeed = aggregateSpeedRef.current;
+      setSpeedHistory((prev) => {
+        if (currentSpeed === 0 && prev[prev.length - 1] === 0 && prev.every((v) => v === 0)) {
+          return prev;
+        }
+        return [...prev.slice(1), currentSpeed];
+      });
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  function handleWindowDragEnter(e: DragEvent<HTMLDivElement>) {
+    if (!e.dataTransfer.types.includes("text/uri-list") && !e.dataTransfer.types.includes("text/plain")) {
+      return;
+    }
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setIsDragOver(true);
+  }
+
+  function handleWindowDragOver(e: DragEvent<HTMLDivElement>) {
+    if (!isDragOver) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  }
+
+  function handleWindowDragLeave(e: DragEvent<HTMLDivElement>) {
+    if (!isDragOver) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDragOver(false);
+    }
+  }
+
+  async function handleWindowDrop(e: DragEvent<HTMLDivElement>) {
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setIsDragOver(false);
+
+    const raw =
+      e.dataTransfer.getData("text/uri-list") || e.dataTransfer.getData("text/plain") || "";
+    const droppedUrls = extractUrlsFromText(raw);
+    if (droppedUrls.length === 0) return;
+
+    if (droppedUrls.length === 1) {
+      const single = droppedUrls[0];
+      const [playlist, streamKind] = await Promise.all([
+        invoke<boolean>("is_playlist_url", { url: single }).catch(() => false),
+        invoke<StreamKind | null>("detect_stream_url", { url: single }).catch(() => null),
+      ]);
+      if (playlist) {
+        await handleInspectPlaylist(single);
+      } else if (streamKind) {
+        await handleInspectMedia(single);
+      } else {
+        await triggerHttpDownload(single);
+      }
+      return;
+    }
+
+    await dispatchBatchUrls(droppedUrls);
+    showToast(`Queued ${droppedUrls.length} dropped links`);
+  }
+
   function toggleExpand(id: string) {
     setExpandedIds((prev) => {
       const next = new Set(prev);
@@ -1281,6 +1399,12 @@ export default function App() {
     };
   }, [downloads]);
 
+  aggregateSpeedRef.current = stats.aggregateSpeedBps;
+
+  const contextMenuItem = contextMenu
+    ? downloads.find((d) => d.id === contextMenu.itemId) ?? null
+    : null;
+
   const visibleDownloads = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return downloads.filter((item) => {
@@ -1314,7 +1438,13 @@ export default function App() {
             : "Completed";
 
   return (
-    <div className="app-shell">
+    <div
+      className="app-shell"
+      onDragEnter={handleWindowDragEnter}
+      onDragOver={handleWindowDragOver}
+      onDragLeave={handleWindowDragLeave}
+      onDrop={(e) => void handleWindowDrop(e)}
+    >
       <Sidebar
         nav={nav}
         onSelectNav={setNav}
@@ -1324,8 +1454,11 @@ export default function App() {
         completedCount={stats.completedCount}
         categoryCounts={stats.categoryCounts}
         aggregateSpeedBps={stats.aggregateSpeedBps}
+        speedHistory={speedHistory}
         speedLimitBps={speedLimitBps}
+        onSpeedLimitChange={handleSpeedLimitChange}
         bridgeStatus={bridgeStatus}
+        onOpenAbout={() => setAboutOpen(true)}
       />
 
       <div className="workspace">
@@ -1343,8 +1476,6 @@ export default function App() {
           onOpenScheduler={() => setSchedulerOpen(true)}
           scheduleActive={schedule.enabled}
           scheduledCount={schedule.deferredUrls.length}
-          searchQuery={searchQuery}
-          onSearchChange={setSearchQuery}
           canPauseAll={stats.canPauseAll}
           canResumeAll={stats.canResumeAll}
           onPauseAll={handlePauseAll}
@@ -1381,9 +1512,30 @@ export default function App() {
             </div>
 
             <div className="section-meta">
+              <div className="search-wrap">
+                <Search size={13} className="search-icon" />
+                <input
+                  type="text"
+                  className="search-input"
+                  placeholder="Filter downloads..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    className="search-clear"
+                    onClick={() => setSearchQuery("")}
+                    aria-label="Clear filter"
+                  >
+                    <X size={12} />
+                  </button>
+                )}
+              </div>
+
               <span className="section-hint" title={outputDir}>
-                {organizeByCategory ? "Auto-sorted" : "Flat folder"} · {segmentCount}x · max{" "}
-                {maxConcurrent} active
+                {organizeByCategory ? "Auto-sorted" : "Flat"} · {segmentCount}x · max{" "}
+                {maxConcurrent}
               </span>
               {stats.finishedCount > 0 && (
                 <button
@@ -1442,12 +1594,47 @@ export default function App() {
                   onOpenFile={(path) => void handleOpenFile(path)}
                   onReveal={(path) => void handleRevealInFolder(path)}
                   onDelete={() => void handleDelete(item)}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    setContextMenu({ x: e.clientX, y: e.clientY, itemId: item.id });
+                  }}
                 />
               ))}
             </div>
           )}
         </main>
       </div>
+
+      {isDragOver && (
+        <div className="drop-overlay" aria-hidden="true">
+          <div className="drop-overlay-card">
+            <div className="drop-overlay-icon">
+              <ArrowDownToLine size={28} />
+            </div>
+            <h3>Drop link to download with SpliceDM</h3>
+            <p>Supports direct files, YouTube videos &amp; playlists, HLS, DASH, or multiple links</p>
+          </div>
+        </div>
+      )}
+
+      {contextMenu && contextMenuItem && (
+        <ContextMenu
+          x={contextMenu.x}
+          y={contextMenu.y}
+          item={contextMenuItem}
+          expanded={expandedIds.has(contextMenuItem.id)}
+          onClose={() => setContextMenu(null)}
+          onPause={() => void handlePause(contextMenuItem.id)}
+          onResume={() => void handleResume(contextMenuItem.id)}
+          onCancel={() => void handleCancel(contextMenuItem.id)}
+          onOpenFile={(path) => void handleOpenFile(path)}
+          onReveal={(path) => void handleRevealInFolder(path)}
+          onToggleExpand={() => toggleExpand(contextMenuItem.id)}
+          onCopyUrl={(u) => void copyTextWithToast(u, "Source URL")}
+          onCopyPath={(p) => void copyTextWithToast(p, "File path")}
+          onDelete={() => void handleDelete(contextMenuItem)}
+        />
+      )}
 
       {mediaInfo && (
         <MediaFormatModal
@@ -1525,9 +1712,12 @@ export default function App() {
           onToggleOrganize={handleToggleOrganize}
           theme={theme}
           onThemeChange={setTheme}
+          onOpenAbout={() => setAboutOpen(true)}
           onClose={() => setSettingsOpen(false)}
         />
       )}
+
+      {aboutOpen && <AboutModal onClose={() => setAboutOpen(false)} />}
     </div>
   );
 }

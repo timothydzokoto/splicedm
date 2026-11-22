@@ -2,7 +2,9 @@
 name = "splicedm"
 version = "0.4.0"
 description = "SpliceDM — High-performance cross-platform Internet Download Manager"
-authors = ["SpliceDM"]
+authors = ["Timothy Dzokoto"]
+homepage = "https://github.com/timothydzokoto"
+repository = "https://github.com/timothydzokoto/splicedm"
 license = "MIT"
 edition = "2021"
 default-run = "splicedm"

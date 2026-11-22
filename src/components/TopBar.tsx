@@ -8,7 +8,6 @@ import {
   Moon,
   Pause,
   Play,
-  Search,
   Settings,
   Sparkles,
   Sun,
@@ -43,8 +42,6 @@ interface TopBarProps {
   onOpenScheduler: () => void;
   scheduleActive: boolean;
   scheduledCount: number;
-  searchQuery: string;
-  onSearchChange: (val: string) => void;
   canPauseAll: boolean;
   canResumeAll: boolean;
   onPauseAll: () => void;
@@ -68,8 +65,6 @@ export function TopBar({
   onOpenScheduler,
   scheduleActive,
   scheduledCount,
-  searchQuery,
-  onSearchChange,
   canPauseAll,
   canResumeAll,
   onPauseAll,
@@ -182,27 +177,6 @@ export function TopBar({
       </form>
 
       <div className="topbar-controls">
-        <div className="search-wrap">
-          <Search size={14} className="search-icon" />
-          <input
-            type="text"
-            className="search-input"
-            placeholder="Filter..."
-            value={searchQuery}
-            onChange={(e) => onSearchChange(e.target.value)}
-          />
-          {searchQuery && (
-            <button
-              type="button"
-              className="search-clear"
-              onClick={() => onSearchChange("")}
-              aria-label="Clear filter"
-            >
-              <X size={12} />
-            </button>
-          )}
-        </div>
-
         <button
           type="button"
           className="icon-btn"
@@ -245,6 +219,8 @@ export function TopBar({
         >
           <Play size={15} />
         </button>
+
+        <span className="topbar-divider" aria-hidden="true" />
 
         <button
           type="button"

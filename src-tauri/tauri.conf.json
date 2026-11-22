@@ -28,9 +28,11 @@
     "active": true,
     "targets": "all",
     "category": "Utility",
+    "publisher": "Timothy Dzokoto",
+    "homepage": "https://github.com/timothydzokoto",
     "shortDescription": "High-performance multi-segment download manager with streaming media extraction",
     "longDescription": "SpliceDM is a cross-platform Internet Download Manager (IDM) alternative featuring parallel HTTP Range downloads with dynamic segment work stealing, SQLite crash recovery, bundled yt-dlp/ffmpeg sidecars, and a Manifest V3 browser companion.",
-    "copyright": "Copyright (c) SpliceDM Contributors",
+    "copyright": "Copyright (c) 2026 Timothy Dzokoto",
     "license": "MIT",
     "externalBin": [
       "binaries/yt-dlp",

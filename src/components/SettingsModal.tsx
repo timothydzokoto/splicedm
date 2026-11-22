@@ -1,8 +1,21 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import { Folder, FolderSearch, Gauge, Globe, Loader2, RefreshCw, RotateCcw, X } from "lucide-react";
+import {
+  Folder,
+  FolderSearch,
+  Gauge,
+  Globe,
+  Loader2,
+  Puzzle,
+  RefreshCw,
+  RotateCcw,
+  SlidersHorizontal,
+  X,
+} from "lucide-react";
 import { ALL_CATEGORIES, CATEGORY_LABELS } from "./CategoryIcon";
+
+type SettingsTab = "general" | "engine" | "integrations";
 
 const SEGMENT_OPTIONS = [1, 4, 8, 16] as const;
 const CONCURRENT_OPTIONS = [1, 2, 3, 5, 8] as const;
@@ -29,6 +42,7 @@ interface SettingsModalProps {
   onToggleOrganize: (checked: boolean) => void;
   theme: "dark" | "light";
   onThemeChange: (theme: "dark" | "light") => void;
+  onOpenAbout: () => void;
   onClose: () => void;
 }
 
@@ -46,8 +60,10 @@ export function SettingsModal({
   onToggleOrganize,
   theme,
   onThemeChange,
+  onOpenAbout,
   onClose,
 }: SettingsModalProps) {
+  const [activeTab, setActiveTab] = useState<SettingsTab>("general");
   const [customMbInput, setCustomMbInput] = useState<string>(() =>
     speedLimitBps > 0 ? String(Number((speedLimitBps / MIB).toFixed(2))) : "",
   );
@@ -177,214 +193,263 @@ export function SettingsModal({
           </button>
         </div>
 
-        <div className="settings-body">
-          <div className="setting-group">
-            <label className="setting-label" htmlFor="save-dir-input">
-              Base Save Directory
-            </label>
-            <div className="dir-input-row">
-              <div className="dir-input-wrap">
-                <Folder size={14} className="dir-icon" />
-                <input
-                  id="save-dir-input"
-                  type="text"
-                  className="text-input"
-                  value={outputDir}
-                  placeholder="Default system Downloads folder"
-                  onChange={(e) => onOutputDirChange(e.target.value)}
-                />
-              </div>
-              <button
-                type="button"
-                className="btn-ghost"
-                onClick={() => void handleBrowseFolder()}
-                title="Browse for download folder"
-              >
-                <FolderSearch size={14} />
-                <span>Browse</span>
-              </button>
-              {defaultDownloadDir && outputDir !== defaultDownloadDir && (
-                <button
-                  type="button"
-                  className="btn-ghost"
-                  onClick={() => onOutputDirChange(defaultDownloadDir)}
-                  title="Reset to default system Downloads folder"
-                >
-                  <RotateCcw size={13} />
-                </button>
-              )}
-            </div>
-          </div>
-
-          <div className="setting-group">
-            <div className="setting-label-row">
-              <span className="setting-label">Global Speed Limit</span>
-              <span className="setting-hint">Live token bucket · 0 = Unlimited</span>
-            </div>
-            <div className="pill-selector">
-              {SPEED_PRESETS.map((preset) => (
-                <button
-                  key={preset.label}
-                  type="button"
-                  className={`pill-opt ${speedLimitBps === preset.bps ? "pill-opt-active" : ""}`}
-                  onClick={() => handleSelectPreset(preset.bps)}
-                >
-                  {preset.label}
-                </button>
-              ))}
-            </div>
-            <div className="custom-speed-row">
-              <Gauge size={13} className="custom-speed-icon" />
-              <input
-                type="number"
-                min="0"
-                step="0.5"
-                className="custom-speed-input"
-                placeholder="Custom cap in MB/s (e.g. 2.5)"
-                value={customMbInput}
-                onChange={(e) => handleCustomSpeedChange(e.target.value)}
-              />
-              <span className="custom-speed-unit">MB/s</span>
-            </div>
-          </div>
-
-          <div className="setting-group">
-            <div className="setting-label-row">
-              <span className="setting-label">Max Concurrent Downloads</span>
-              <span className="setting-hint">Excess transfers auto-queue</span>
-            </div>
-            <div className="pill-selector">
-              {CONCURRENT_OPTIONS.map((n) => (
-                <button
-                  key={n}
-                  type="button"
-                  className={`pill-opt ${maxConcurrent === n ? "pill-opt-active" : ""}`}
-                  onClick={() => onMaxConcurrentChange(n)}
-                >
-                  {n}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="setting-group">
-            <div className="setting-label-row">
-              <span className="setting-label">Parallel HTTP Segments</span>
-              <span className="setting-hint">Auto-splits slow segments</span>
-            </div>
-            <div className="pill-selector">
-              {SEGMENT_OPTIONS.map((n) => (
-                <button
-                  key={n}
-                  type="button"
-                  className={`pill-opt ${segmentCount === n ? "pill-opt-active" : ""}`}
-                  onClick={() => onSegmentCountChange(n)}
-                >
-                  {n} {n === 1 ? "stream" : "segments"}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="setting-group">
-            <label className="switch-row">
-              <div>
-                <div className="setting-label">Sort into folders by file type</div>
-                <div className="setting-hint">
-                  Places files into{" "}
-                  {ALL_CATEGORIES.map((c) => CATEGORY_LABELS[c]).join(", ")} subfolders
-                </div>
-              </div>
-              <input
-                type="checkbox"
-                className="toggle-input"
-                checked={organizeByCategory}
-                onChange={(e) => onToggleOrganize(e.target.checked)}
-              />
-            </label>
-          </div>
-
-          <div className="setting-group">
-            <div className="setting-label">yt-dlp Media Engine</div>
-            <div className="ytdlp-engine-row">
-              <div>
-                <span className="ytdlp-version-pill">
-                  {ytdlpVersion ? `v${ytdlpVersion}` : "Checking..."}
-                </span>
-                <div className="setting-hint">
-                  Writable sidecar for YouTube, HLS &amp; DASH extraction
-                </div>
-              </div>
-              <button
-                type="button"
-                className="btn-ghost"
-                onClick={() => void handleUpdateYtdlp()}
-                disabled={ytdlpUpdating}
-              >
-                {ytdlpUpdating ? (
-                  <Loader2 size={14} className="spin" />
-                ) : (
-                  <RefreshCw size={14} />
-                )}
-                <span>{ytdlpUpdating ? "Updating..." : "Update yt-dlp"}</span>
-              </button>
-            </div>
-            {ytdlpMessage && <div className="ytdlp-status-msg">{ytdlpMessage}</div>}
-            {ytdlpError && <div className="ytdlp-status-err">{ytdlpError}</div>}
-          </div>
-
-          <div className="setting-group">
-            <div className="setting-label-row">
-              <span className="setting-label">Browser Extension Host</span>
-              <span className="setting-hint">Chrome, Edge, Brave, Vivaldi &amp; Firefox</span>
-            </div>
-            <div className="dir-input-row">
-              <div className="dir-input-wrap">
-                <Globe size={14} className="dir-icon" />
-                <input
-                  type="text"
-                  className="text-input"
-                  value={extIdInput}
-                  placeholder="Paste 32-char Extension ID from chrome://extensions"
-                  onChange={(e) => setExtIdInput(e.target.value)}
-                />
-              </div>
-              <button
-                type="button"
-                className="btn-ghost"
-                onClick={() => void handleRegisterNativeHost()}
-                disabled={!extIdInput.trim() || extRegistering}
-              >
-                {extRegistering ? <Loader2 size={14} className="spin" /> : null}
-                <span>{extRegistering ? "Registering..." : "Register Host"}</span>
-              </button>
-            </div>
-            {extMessage && <div className="ytdlp-status-msg">{extMessage}</div>}
-            {extError && <div className="ytdlp-status-err">{extError}</div>}
-          </div>
-
-          <div className="setting-group">
-            <div className="setting-label">Appearance</div>
-            <div className="pill-selector">
-              <button
-                type="button"
-                className={`pill-opt ${theme === "dark" ? "pill-opt-active" : ""}`}
-                onClick={() => onThemeChange("dark")}
-              >
-                Dark
-              </button>
-              <button
-                type="button"
-                className={`pill-opt ${theme === "light" ? "pill-opt-active" : ""}`}
-                onClick={() => onThemeChange("light")}
-              >
-                Light
-              </button>
-            </div>
-          </div>
+        <div className="segmented-tabs">
+          <button
+            type="button"
+            className={`seg-tab ${activeTab === "general" ? "seg-tab-active" : ""}`}
+            onClick={() => setActiveTab("general")}
+          >
+            <SlidersHorizontal size={13} />
+            General
+          </button>
+          <button
+            type="button"
+            className={`seg-tab ${activeTab === "engine" ? "seg-tab-active" : ""}`}
+            onClick={() => setActiveTab("engine")}
+          >
+            <Gauge size={13} />
+            Engine
+          </button>
+          <button
+            type="button"
+            className={`seg-tab ${activeTab === "integrations" ? "seg-tab-active" : ""}`}
+            onClick={() => setActiveTab("integrations")}
+          >
+            <Puzzle size={13} />
+            Integrations
+          </button>
         </div>
 
-        <div className="modal-footer">
+        <div className="settings-body">
+          {activeTab === "general" && (
+            <>
+              <div className="setting-group">
+                <label className="setting-label" htmlFor="save-dir-input">
+                  Base Save Directory
+                </label>
+                <div className="dir-input-row">
+                  <div className="dir-input-wrap">
+                    <Folder size={14} className="dir-icon" />
+                    <input
+                      id="save-dir-input"
+                      type="text"
+                      className="text-input"
+                      value={outputDir}
+                      placeholder="Default system Downloads folder"
+                      onChange={(e) => onOutputDirChange(e.target.value)}
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    onClick={() => void handleBrowseFolder()}
+                    title="Browse for download folder"
+                  >
+                    <FolderSearch size={14} />
+                    <span>Browse</span>
+                  </button>
+                  {defaultDownloadDir && outputDir !== defaultDownloadDir && (
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      onClick={() => onOutputDirChange(defaultDownloadDir)}
+                      title="Reset to default system Downloads folder"
+                    >
+                      <RotateCcw size={13} />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="setting-group">
+                <label className="switch-row">
+                  <div>
+                    <div className="setting-label">Sort into folders by file type</div>
+                    <div className="setting-hint">
+                      Places files into{" "}
+                      {ALL_CATEGORIES.map((c) => CATEGORY_LABELS[c]).join(", ")} subfolders
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    className="toggle-input"
+                    checked={organizeByCategory}
+                    onChange={(e) => onToggleOrganize(e.target.checked)}
+                  />
+                </label>
+              </div>
+
+              <div className="setting-group">
+                <div className="setting-label">Appearance</div>
+                <div className="pill-selector">
+                  <button
+                    type="button"
+                    className={`pill-opt ${theme === "dark" ? "pill-opt-active" : ""}`}
+                    onClick={() => onThemeChange("dark")}
+                  >
+                    Dark
+                  </button>
+                  <button
+                    type="button"
+                    className={`pill-opt ${theme === "light" ? "pill-opt-active" : ""}`}
+                    onClick={() => onThemeChange("light")}
+                  >
+                    Light
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
+
+          {activeTab === "engine" && (
+            <>
+              <div className="setting-group">
+                <div className="setting-label-row">
+                  <span className="setting-label">Global Speed Limit</span>
+                  <span className="setting-hint">Live token bucket · 0 = Unlimited</span>
+                </div>
+                <div className="pill-selector">
+                  {SPEED_PRESETS.map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      className={`pill-opt ${speedLimitBps === preset.bps ? "pill-opt-active" : ""}`}
+                      onClick={() => handleSelectPreset(preset.bps)}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="custom-speed-row">
+                  <Gauge size={13} className="custom-speed-icon" />
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.5"
+                    className="custom-speed-input"
+                    placeholder="Custom cap in MB/s (e.g. 2.5)"
+                    value={customMbInput}
+                    onChange={(e) => handleCustomSpeedChange(e.target.value)}
+                  />
+                  <span className="custom-speed-unit">MB/s</span>
+                </div>
+              </div>
+
+              <div className="setting-group">
+                <div className="setting-label-row">
+                  <span className="setting-label">Max Concurrent Downloads</span>
+                  <span className="setting-hint">Excess transfers auto-queue</span>
+                </div>
+                <div className="pill-selector">
+                  {CONCURRENT_OPTIONS.map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      className={`pill-opt ${maxConcurrent === n ? "pill-opt-active" : ""}`}
+                      onClick={() => onMaxConcurrentChange(n)}
+                    >
+                      {n}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="setting-group">
+                <div className="setting-label-row">
+                  <span className="setting-label">Parallel HTTP Segments</span>
+                  <span className="setting-hint">Auto-splits slow segments</span>
+                </div>
+                <div className="pill-selector">
+                  {SEGMENT_OPTIONS.map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      className={`pill-opt ${segmentCount === n ? "pill-opt-active" : ""}`}
+                      onClick={() => onSegmentCountChange(n)}
+                    >
+                      {n} {n === 1 ? "stream" : "segments"}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </>
+          )}
+
+          {activeTab === "integrations" && (
+            <>
+              <div className="setting-group">
+                <div className="setting-label">yt-dlp Media Engine</div>
+                <div className="ytdlp-engine-row">
+                  <div>
+                    <span className="ytdlp-version-pill">
+                      {ytdlpVersion ? `v${ytdlpVersion}` : "Checking..."}
+                    </span>
+                    <div className="setting-hint">
+                      Writable sidecar for YouTube, HLS &amp; DASH extraction
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    onClick={() => void handleUpdateYtdlp()}
+                    disabled={ytdlpUpdating}
+                  >
+                    {ytdlpUpdating ? (
+                      <Loader2 size={14} className="spin" />
+                    ) : (
+                      <RefreshCw size={14} />
+                    )}
+                    <span>{ytdlpUpdating ? "Updating..." : "Update yt-dlp"}</span>
+                  </button>
+                </div>
+                {ytdlpMessage && <div className="ytdlp-status-msg">{ytdlpMessage}</div>}
+                {ytdlpError && <div className="ytdlp-status-err">{ytdlpError}</div>}
+              </div>
+
+              <div className="setting-group">
+                <div className="setting-label-row">
+                  <span className="setting-label">Browser Extension Host</span>
+                  <span className="setting-hint">Chrome, Edge, Brave, Vivaldi &amp; Firefox</span>
+                </div>
+                <div className="dir-input-row">
+                  <div className="dir-input-wrap">
+                    <Globe size={14} className="dir-icon" />
+                    <input
+                      type="text"
+                      className="text-input"
+                      value={extIdInput}
+                      placeholder="Paste 32-char Extension ID from chrome://extensions"
+                      onChange={(e) => setExtIdInput(e.target.value)}
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    onClick={() => void handleRegisterNativeHost()}
+                    disabled={!extIdInput.trim() || extRegistering}
+                  >
+                    {extRegistering ? <Loader2 size={14} className="spin" /> : null}
+                    <span>{extRegistering ? "Registering..." : "Register Host"}</span>
+                  </button>
+                </div>
+                {extMessage && <div className="ytdlp-status-msg">{extMessage}</div>}
+                {extError && <div className="ytdlp-status-err">{extError}</div>}
+              </div>
+            </>
+          )}
+        </div>
+
+        <div className="modal-footer modal-footer-between">
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={() => {
+              onClose();
+              onOpenAbout();
+            }}
+          >
+            About SpliceDM
+          </button>
           <button type="button" className="btn-primary" onClick={onClose}>
             Done
           </button>

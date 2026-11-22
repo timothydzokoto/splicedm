@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type MouseEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Check,
@@ -37,6 +37,7 @@ interface DownloadRowProps {
   onOpenFile: (path: string) => void;
   onReveal: (path: string) => void;
   onDelete: () => void;
+  onContextMenu: (e: MouseEvent<HTMLElement>) => void;
 }
 
 export function DownloadRow({
@@ -49,6 +50,7 @@ export function DownloadRow({
   onOpenFile,
   onReveal,
   onDelete,
+  onContextMenu,
 }: DownloadRowProps) {
   const [sha256, setSha256] = useState<string | null>(null);
   const [hashing, setHashing] = useState(false);
@@ -126,7 +128,12 @@ export function DownloadRow({
       : null;
 
   return (
-    <article className={`dl-row ${expanded ? "dl-row-expanded" : ""}`}>
+    <article
+      className={`dl-row ${expanded ? "dl-row-expanded" : ""} ${
+        item.status === "downloading" ? "dl-row-active" : ""
+      }`}
+      onContextMenu={onContextMenu}
+    >
       <div className="dl-row-main" onClick={onToggleExpand}>
         <div className={`dl-icon-tile tile-${item.category}`}>
           <CategoryIcon category={item.category} size={18} />
