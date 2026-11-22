@@ -12,6 +12,7 @@ import { listen } from "@tauri-apps/api/event";
 import {
   ArrowDownToLine,
   CheckCircle2,
+  ClipboardCheck,
   FolderCheck,
   Globe,
   Search,
@@ -60,6 +61,11 @@ const MAX_CONCURRENT_STORAGE_KEY = "splicedm.maxConcurrent";
 const EMBED_SUBTITLES_STORAGE_KEY = "splicedm.embedSubtitles";
 const SCHEDULE_STORAGE_KEY = "splicedm.schedule";
 const NOTIFY_STORAGE_KEY = "splicedm.notify";
+const PROXY_STORAGE_KEY = "splicedm.proxyUrl";
+const CLIPBOARD_MONITOR_STORAGE_KEY = "splicedm.clipboardMonitor";
+
+const DOWNLOADABLE_URL_EXT =
+  /\.(zip|rar|7z|tar|gz|tgz|bz2|xz|iso|img|exe|msi|dmg|pkg|deb|rpm|appimage|apk|bin|pdf|mp4|mkv|webm|mov|avi|mp3|flac|wav|m4a|m3u8|mpd)(\?|$)/i;
 
 const DEFAULT_SCHEDULE: ScheduleConfig = {
   enabled: false,
@@ -167,6 +173,21 @@ export default function App() {
       return true;
     }
   });
+  const [proxyUrl, setProxyUrl] = useState<string>(() => {
+    try {
+      return localStorage.getItem(PROXY_STORAGE_KEY) ?? "";
+    } catch {
+      return "";
+    }
+  });
+  const [clipboardMonitor, setClipboardMonitor] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(CLIPBOARD_MONITOR_STORAGE_KEY) === "true";
+    } catch {
+      return false;
+    }
+  });
+  const [clipboardCandidate, setClipboardCandidate] = useState<string | null>(null);
   const [schedule, setSchedule] = useState<ScheduleConfig>(() => {
     try {
       const raw = localStorage.getItem(SCHEDULE_STORAGE_KEY);
@@ -224,6 +245,7 @@ export default function App() {
   const toastTimerRef = useRef<number | null>(null);
   const dragDepthRef = useRef(0);
   const aggregateSpeedRef = useRef(0);
+  const lastClipboardSeenRef = useRef<string>("");
   const lastStartFiredRef = useRef<string>("");
   const lastStopFiredRef = useRef<string>("");
   outputDirRef.current = outputDir;
@@ -293,6 +315,31 @@ export default function App() {
     setNotifyEnabled(checked);
     try {
       localStorage.setItem(NOTIFY_STORAGE_KEY, String(checked));
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
+  function handleToggleClipboardMonitor(checked: boolean) {
+    setClipboardMonitor(checked);
+    if (!checked) setClipboardCandidate(null);
+    try {
+      localStorage.setItem(CLIPBOARD_MONITOR_STORAGE_KEY, String(checked));
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
+  async function handleProxyUrlApply(rawProxy: string) {
+    const trimmed = rawProxy.trim();
+    const applied = await invoke<string | null>("set_proxy_url", {
+      proxyUrl: trimmed || null,
+    });
+    const nextVal = applied ?? "";
+    setProxyUrl(nextVal);
+    try {
+      if (nextVal) localStorage.setItem(PROXY_STORAGE_KEY, nextVal);
+      else localStorage.removeItem(PROXY_STORAGE_KEY);
     } catch {
       // Ignore storage errors.
     }
@@ -813,9 +860,12 @@ export default function App() {
       .then((status) => setBridgeStatus(status))
       .catch(() => {});
 
-    // Sync persisted Tier 2 engine limits to the Rust backend on startup.
+    // Sync persisted engine limits & proxy to the Rust backend on startup.
     void invoke("set_speed_limit", { bytesPerSec: speedLimitBps }).catch(() => {});
     void invoke("set_max_concurrent_downloads", { maxConcurrent }).catch(() => {});
+    if (proxyUrl.trim()) {
+      void invoke("set_proxy_url", { proxyUrl: proxyUrl.trim() }).catch(() => {});
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -1160,6 +1210,14 @@ export default function App() {
     }
   }
 
+  async function handleForceStart(downloadId: string) {
+    try {
+      await invoke("force_start_download", { downloadId });
+    } catch (err) {
+      setFormError(extractErrorMessage(err));
+    }
+  }
+
   async function handleDelete(item: DownloadItemState) {
     try {
       await invoke("delete_download", { downloadId: item.id });
@@ -1275,6 +1333,70 @@ export default function App() {
     }, 1000);
     return () => window.clearInterval(id);
   }, []);
+
+  // Optional smart clipboard URL monitor: checks on focus + gentle poll while focused.
+  useEffect(() => {
+    if (!clipboardMonitor) return;
+
+    const inspectClipboard = async () => {
+      if (!document.hasFocus()) return;
+      try {
+        const text = (await navigator.clipboard.readText()).trim();
+        if (!text || text === lastClipboardSeenRef.current) return;
+        if (!/^https?:\/\/\S+$/i.test(text)) return;
+
+        lastClipboardSeenRef.current = text;
+        const alreadyKnown = downloads.some((d) => d.url === text);
+        if (alreadyKnown) return;
+
+        const isDirectFile = DOWNLOADABLE_URL_EXT.test(text);
+        if (isDirectFile) {
+          setClipboardCandidate(text);
+          return;
+        }
+
+        const [playlist, stream] = await Promise.all([
+          invoke<boolean>("is_playlist_url", { url: text }).catch(() => false),
+          invoke<StreamKind | null>("detect_stream_url", { url: text }).catch(() => null),
+        ]);
+        if (playlist || stream) {
+          setClipboardCandidate(text);
+        }
+      } catch {
+        // Clipboard permission denied or unavailable.
+      }
+    };
+
+    const onFocus = () => {
+      void inspectClipboard();
+    };
+    window.addEventListener("focus", onFocus);
+    const timer = window.setInterval(() => {
+      void inspectClipboard();
+    }, 3000);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      window.clearInterval(timer);
+    };
+  }, [clipboardMonitor, downloads]);
+
+  async function handleAcceptClipboardUrl() {
+    if (!clipboardCandidate) return;
+    const target = clipboardCandidate;
+    setClipboardCandidate(null);
+
+    const [playlist, streamKind] = await Promise.all([
+      invoke<boolean>("is_playlist_url", { url: target }).catch(() => false),
+      invoke<StreamKind | null>("detect_stream_url", { url: target }).catch(() => null),
+    ]);
+    if (playlist) {
+      await handleInspectPlaylist(target);
+    } else if (streamKind) {
+      await handleInspectMedia(target);
+    } else {
+      await triggerHttpDownload(target);
+    }
+  }
 
   function handleWindowDragEnter(e: DragEvent<HTMLDivElement>) {
     if (!e.dataTransfer.types.includes("text/uri-list") && !e.dataTransfer.types.includes("text/plain")) {
@@ -1486,6 +1608,32 @@ export default function App() {
         />
 
         <main className="workspace-content">
+          {clipboardCandidate && (
+            <div className="banner-clipboard" role="status">
+              <div className="banner-clipboard-info">
+                <ClipboardCheck size={15} />
+                <span className="banner-clipboard-url" title={clipboardCandidate}>
+                  Clipboard link: <strong>{clipboardCandidate}</strong>
+                </span>
+              </div>
+              <div className="banner-clipboard-actions">
+                <button
+                  type="button"
+                  className="btn-primary btn-xs"
+                  onClick={() => void handleAcceptClipboardUrl()}
+                >
+                  Download
+                </button>
+                <button
+                  type="button"
+                  className="btn-subtle"
+                  onClick={() => setClipboardCandidate(null)}
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
           {toastMessage && (
             <div className="banner-toast" role="status">
               <CheckCircle2 size={14} />
@@ -1590,6 +1738,7 @@ export default function App() {
                   onToggleExpand={() => toggleExpand(item.id)}
                   onPause={() => void handlePause(item.id)}
                   onResume={() => void handleResume(item.id)}
+                  onForceStart={() => void handleForceStart(item.id)}
                   onCancel={() => void handleCancel(item.id)}
                   onOpenFile={(path) => void handleOpenFile(path)}
                   onReveal={(path) => void handleRevealInFolder(path)}
@@ -1626,6 +1775,7 @@ export default function App() {
           onClose={() => setContextMenu(null)}
           onPause={() => void handlePause(contextMenuItem.id)}
           onResume={() => void handleResume(contextMenuItem.id)}
+          onForceStart={() => void handleForceStart(contextMenuItem.id)}
           onCancel={() => void handleCancel(contextMenuItem.id)}
           onOpenFile={(path) => void handleOpenFile(path)}
           onReveal={(path) => void handleRevealInFolder(path)}
@@ -1710,6 +1860,10 @@ export default function App() {
           onMaxConcurrentChange={handleMaxConcurrentChange}
           organizeByCategory={organizeByCategory}
           onToggleOrganize={handleToggleOrganize}
+          clipboardMonitor={clipboardMonitor}
+          onToggleClipboardMonitor={handleToggleClipboardMonitor}
+          proxyUrl={proxyUrl}
+          onProxyUrlApply={handleProxyUrlApply}
           theme={theme}
           onThemeChange={setTheme}
           onOpenAbout={() => setAboutOpen(true)}

@@ -16,6 +16,7 @@ import {
   ShieldCheck,
   Trash2,
   X,
+  Zap,
 } from "lucide-react";
 import type { DownloadItemState, SegmentRecord } from "../types/download";
 import { formatBytes, formatDuration, formatEta, formatSpeed } from "../utils/format";
@@ -33,6 +34,7 @@ interface DownloadRowProps {
   onToggleExpand: () => void;
   onPause: () => void;
   onResume: () => void;
+  onForceStart: () => void;
   onCancel: () => void;
   onOpenFile: (path: string) => void;
   onReveal: (path: string) => void;
@@ -46,6 +48,7 @@ export function DownloadRow({
   onToggleExpand,
   onPause,
   onResume,
+  onForceStart,
   onCancel,
   onOpenFile,
   onReveal,
@@ -223,6 +226,16 @@ export function DownloadRow({
         </div>
 
         <div className="dl-actions" onClick={(e) => e.stopPropagation()}>
+          {item.status === "queued" && (
+            <button
+              type="button"
+              className="row-btn row-btn-primary"
+              onClick={onForceStart}
+              title="Force start now (bypass queue limit)"
+            >
+              <Zap size={14} />
+            </button>
+          )}
           {canPause && (
             <button
               type="button"

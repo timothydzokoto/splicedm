@@ -7,6 +7,7 @@ import {
   Gauge,
   Globe,
   Loader2,
+  Network,
   Puzzle,
   RefreshCw,
   RotateCcw,
@@ -40,6 +41,10 @@ interface SettingsModalProps {
   onMaxConcurrentChange: (max: number) => void;
   organizeByCategory: boolean;
   onToggleOrganize: (checked: boolean) => void;
+  clipboardMonitor: boolean;
+  onToggleClipboardMonitor: (checked: boolean) => void;
+  proxyUrl: string;
+  onProxyUrlApply: (proxy: string) => Promise<void>;
   theme: "dark" | "light";
   onThemeChange: (theme: "dark" | "light") => void;
   onOpenAbout: () => void;
@@ -58,6 +63,10 @@ export function SettingsModal({
   onMaxConcurrentChange,
   organizeByCategory,
   onToggleOrganize,
+  clipboardMonitor,
+  onToggleClipboardMonitor,
+  proxyUrl,
+  onProxyUrlApply,
   theme,
   onThemeChange,
   onOpenAbout,
@@ -67,6 +76,12 @@ export function SettingsModal({
   const [customMbInput, setCustomMbInput] = useState<string>(() =>
     speedLimitBps > 0 ? String(Number((speedLimitBps / MIB).toFixed(2))) : "",
   );
+  const [proxyInput, setProxyInput] = useState(proxyUrl);
+  const [proxySaving, setProxySaving] = useState(false);
+  const [proxyMsg, setProxyMsg] = useState<string | null>(null);
+  const [proxyErr, setProxyErr] = useState<string | null>(null);
+  const [autostartEnabled, setAutostartEnabled] = useState(false);
+  const [autostartBusy, setAutostartBusy] = useState(false);
   const [ytdlpVersion, setYtdlpVersion] = useState<string | null>(null);
   const [ytdlpUpdating, setYtdlpUpdating] = useState(false);
   const [ytdlpMessage, setYtdlpMessage] = useState<string | null>(null);
@@ -85,10 +100,52 @@ export function SettingsModal({
       .catch(() => {
         if (active) setYtdlpVersion("Unavailable");
       });
+    invoke<boolean>("get_autostart_enabled")
+      .then((enabled) => {
+        if (active) setAutostartEnabled(enabled);
+      })
+      .catch(() => {});
     return () => {
       active = false;
     };
   }, []);
+
+  async function handleToggleAutostart(checked: boolean) {
+    if (autostartBusy) return;
+    setAutostartBusy(true);
+    try {
+      const next = await invoke<boolean>("set_autostart_enabled", { enabled: checked });
+      setAutostartEnabled(next);
+    } catch {
+      // Revert silently if OS blocks startup registration.
+    } finally {
+      setAutostartBusy(false);
+    }
+  }
+
+  async function handleApplyProxy(nextVal: string) {
+    if (proxySaving) return;
+    setProxySaving(true);
+    setProxyMsg(null);
+    setProxyErr(null);
+    try {
+      await onProxyUrlApply(nextVal);
+      setProxyInput(nextVal.trim());
+      setProxyMsg(
+        nextVal.trim()
+          ? "Proxy applied to HTTP downloads and yt-dlp."
+          : "Proxy cleared — using direct connection.",
+      );
+    } catch (err) {
+      const msg =
+        err && typeof err === "object" && "message" in err
+          ? String((err as { message: unknown }).message)
+          : "Invalid proxy URL (use http://, https://, or socks5://)";
+      setProxyErr(msg);
+    } finally {
+      setProxySaving(false);
+    }
+  }
 
   async function handleBrowseFolder() {
     try {
@@ -280,6 +337,41 @@ export function SettingsModal({
               </div>
 
               <div className="setting-group">
+                <label className="switch-row">
+                  <div>
+                    <div className="setting-label">Launch at system startup</div>
+                    <div className="setting-hint">
+                      Starts silently in the system tray so browser handoffs work from boot
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    className="toggle-input"
+                    checked={autostartEnabled}
+                    disabled={autostartBusy}
+                    onChange={(e) => void handleToggleAutostart(e.target.checked)}
+                  />
+                </label>
+              </div>
+
+              <div className="setting-group">
+                <label className="switch-row">
+                  <div>
+                    <div className="setting-label">Monitor clipboard for download links</div>
+                    <div className="setting-hint">
+                      Shows a quick prompt when you copy a direct file, YouTube, or stream URL
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    className="toggle-input"
+                    checked={clipboardMonitor}
+                    onChange={(e) => onToggleClipboardMonitor(e.target.checked)}
+                  />
+                </label>
+              </div>
+
+              <div className="setting-group">
                 <div className="setting-label">Appearance</div>
                 <div className="pill-selector">
                   <button
@@ -371,6 +463,47 @@ export function SettingsModal({
                     </button>
                   ))}
                 </div>
+              </div>
+
+              <div className="setting-group">
+                <div className="setting-label-row">
+                  <span className="setting-label">HTTP / HTTPS / SOCKS5 Proxy</span>
+                  <span className="setting-hint">Applies to HTTP engine &amp; yt-dlp</span>
+                </div>
+                <div className="dir-input-row">
+                  <div className="dir-input-wrap">
+                    <Network size={14} className="dir-icon" />
+                    <input
+                      type="text"
+                      className="text-input"
+                      value={proxyInput}
+                      placeholder="e.g. socks5://127.0.0.1:1080 or http://user:pass@host:8080"
+                      onChange={(e) => setProxyInput(e.target.value)}
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    disabled={proxySaving}
+                    onClick={() => void handleApplyProxy(proxyInput)}
+                  >
+                    {proxySaving ? <Loader2 size={14} className="spin" /> : null}
+                    <span>Apply</span>
+                  </button>
+                  {proxyUrl && (
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      disabled={proxySaving}
+                      onClick={() => void handleApplyProxy("")}
+                      title="Clear proxy and use direct connection"
+                    >
+                      <X size={13} />
+                    </button>
+                  )}
+                </div>
+                {proxyMsg && <div className="ytdlp-status-msg">{proxyMsg}</div>}
+                {proxyErr && <div className="ytdlp-status-err">{proxyErr}</div>}
               </div>
             </>
           )}

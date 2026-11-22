@@ -243,6 +243,7 @@ pub struct MediaDownloadRequest {
     pub organize_by_category: bool,
     pub embed_subtitles: bool,
     pub limit_bps: u64,
+    pub proxy_url: Option<String>,
 }
 
 /// Real-time lifecycle and progress events emitted during a sidecar media download.
@@ -418,6 +419,7 @@ pub async fn inspect_playlist(
     app: &AppHandle,
     raw_url: &str,
     headers: &RequestHeaders,
+    proxy_url: Option<&str>,
 ) -> Result<PlaylistInfo, DownloadError> {
     let trimmed = raw_url.trim();
     let parsed = Url::parse(trimmed).map_err(|err| DownloadError::InvalidUrl {
@@ -434,13 +436,18 @@ pub async fn inspect_playlist(
     let clean_headers = headers.sanitized();
 
     if is_youtube {
-        match run_ytdlp_playlist_inspect(app, trimmed, &parsed, None).await {
+        match run_ytdlp_playlist_inspect(app, trimmed, &parsed, None, proxy_url).await {
             Ok(stdout) => return parse_ytdlp_playlist_json(&stdout, trimmed),
             Err(first_err) => {
                 if clean_headers.cookie.is_some() {
-                    if let Ok(stdout) =
-                        run_ytdlp_playlist_inspect(app, trimmed, &parsed, Some(&clean_headers))
-                            .await
+                    if let Ok(stdout) = run_ytdlp_playlist_inspect(
+                        app,
+                        trimmed,
+                        &parsed,
+                        Some(&clean_headers),
+                        proxy_url,
+                    )
+                    .await
                     {
                         return parse_ytdlp_playlist_json(&stdout, trimmed);
                     }
@@ -450,7 +457,8 @@ pub async fn inspect_playlist(
         }
     }
 
-    let stdout = run_ytdlp_playlist_inspect(app, trimmed, &parsed, Some(&clean_headers)).await?;
+    let stdout =
+        run_ytdlp_playlist_inspect(app, trimmed, &parsed, Some(&clean_headers), proxy_url).await?;
     parse_ytdlp_playlist_json(&stdout, trimmed)
 }
 
@@ -459,6 +467,7 @@ async fn run_ytdlp_playlist_inspect(
     trimmed: &str,
     parsed: &Url,
     headers: Option<&RequestHeaders>,
+    proxy_url: Option<&str>,
 ) -> Result<String, DownloadError> {
     let ytdlp = resolve_writable_ytdlp(app).await?;
     let mut args = vec![
@@ -468,6 +477,11 @@ async fn run_ytdlp_playlist_inspect(
         "--no-warnings".to_owned(),
         "--skip-download".to_owned(),
     ];
+
+    if let Some(proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--proxy".to_owned());
+        args.push(proxy.to_owned());
+    }
 
     let _cookie_guard = if let Some(h) = headers {
         append_ytdlp_header_args(&mut args, parsed, h)?
@@ -507,6 +521,7 @@ pub async fn inspect_media_formats(
     app: &AppHandle,
     raw_url: &str,
     headers: &RequestHeaders,
+    proxy_url: Option<&str>,
 ) -> Result<MediaInfo, DownloadError> {
     let trimmed = raw_url.trim();
     let parsed = Url::parse(trimmed).map_err(|err| DownloadError::InvalidUrl {
@@ -527,12 +542,13 @@ pub async fn inspect_media_formats(
     // public videos. Try yt-dlp's native defaults first, and retry with a Netscape
     // cookies file only if YouTube requires sign-in/age-verification.
     if stream_kind == StreamKind::YouTube {
-        match run_ytdlp_inspect(app, trimmed, &parsed, None).await {
+        match run_ytdlp_inspect(app, trimmed, &parsed, None, proxy_url).await {
             Ok(stdout) => return parse_ytdlp_info_json(&stdout, trimmed, stream_kind),
             Err(first_err) => {
                 if clean_headers.cookie.is_some() {
                     if let Ok(stdout) =
-                        run_ytdlp_inspect(app, trimmed, &parsed, Some(&clean_headers)).await
+                        run_ytdlp_inspect(app, trimmed, &parsed, Some(&clean_headers), proxy_url)
+                            .await
                     {
                         return parse_ytdlp_info_json(&stdout, trimmed, stream_kind);
                     }
@@ -542,7 +558,7 @@ pub async fn inspect_media_formats(
         }
     }
 
-    let stdout = run_ytdlp_inspect(app, trimmed, &parsed, Some(&clean_headers)).await?;
+    let stdout = run_ytdlp_inspect(app, trimmed, &parsed, Some(&clean_headers), proxy_url).await?;
     parse_ytdlp_info_json(&stdout, trimmed, stream_kind)
 }
 
@@ -551,6 +567,7 @@ async fn run_ytdlp_inspect(
     trimmed: &str,
     parsed: &Url,
     headers: Option<&RequestHeaders>,
+    proxy_url: Option<&str>,
 ) -> Result<String, DownloadError> {
     let ytdlp = resolve_writable_ytdlp(app).await?;
 
@@ -560,6 +577,11 @@ async fn run_ytdlp_inspect(
         "--no-warnings".to_owned(),
         "--skip-download".to_owned(),
     ];
+
+    if let Some(proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--proxy".to_owned());
+        args.push(proxy.to_owned());
+    }
 
     let _cookie_guard = if let Some(h) = headers {
         append_ytdlp_header_args(&mut args, parsed, h)?
@@ -914,6 +936,7 @@ async fn execute_sidecar_pipeline(
     control_rx: &mut watch::Receiver<ControlSignal>,
 ) -> Result<(PathBuf, bool), DownloadError> {
     let want_subs = request.embed_subtitles && !request.is_audio_only;
+    let proxy = request.proxy_url.as_deref();
 
     if request.needs_audio_merge {
         let video_template = temp_dir.join("video.%(ext)s");
@@ -927,6 +950,7 @@ async fn execute_sidecar_pipeline(
             "video",
             request.limit_bps,
             want_subs,
+            proxy,
             progress_tx,
             control_rx,
         )
@@ -947,6 +971,7 @@ async fn execute_sidecar_pipeline(
                     "stream",
                     request.limit_bps,
                     want_subs,
+                    proxy,
                     progress_tx,
                     control_rx,
                 )
@@ -1000,6 +1025,7 @@ async fn execute_sidecar_pipeline(
             "audio",
             request.limit_bps,
             false,
+            proxy,
             progress_tx,
             control_rx,
         )
@@ -1078,6 +1104,7 @@ async fn execute_sidecar_pipeline(
             "stream",
             request.limit_bps,
             want_subs,
+            proxy,
             progress_tx,
             control_rx,
         )
@@ -1095,6 +1122,7 @@ async fn execute_sidecar_pipeline(
                     "stream",
                     request.limit_bps,
                     want_subs,
+                    proxy,
                     progress_tx,
                     control_rx,
                 )
@@ -1131,6 +1159,7 @@ fn build_ytdlp_download_args(
     output_str: String,
     limit_bps: u64,
     download_subs: bool,
+    proxy_url: Option<&str>,
 ) -> Vec<String> {
     let progress_template = format!(
         "download:{PROGRESS_MARKER}%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s"
@@ -1158,6 +1187,11 @@ fn build_ytdlp_download_args(
         args.push(limit_bps.to_string());
     }
 
+    if let Some(proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--proxy".to_owned());
+        args.push(proxy.to_owned());
+    }
+
     if download_subs {
         args.push("--write-subs".to_owned());
         args.push("--write-auto-subs".to_owned());
@@ -1181,12 +1215,14 @@ async fn run_ytdlp_download(
     stage: &str,
     limit_bps: u64,
     download_subs: bool,
+    proxy_url: Option<&str>,
     progress_tx: &mpsc::Sender<MediaDownloadEvent>,
     control_rx: &mut watch::Receiver<ControlSignal>,
 ) -> Result<(), DownloadError> {
     let ytdlp = resolve_writable_ytdlp(app).await?;
     let output_str = output_template.to_string_lossy().into_owned();
-    let mut args = build_ytdlp_download_args(format_selector, output_str, limit_bps, download_subs);
+    let mut args =
+        build_ytdlp_download_args(format_selector, output_str, limit_bps, download_subs, proxy_url);
 
     let parsed_url = Url::parse(url).ok();
     let is_youtube = detect_stream_url(url) == Some(StreamKind::YouTube);
@@ -2154,17 +2190,27 @@ mod tests {
 
     #[test]
     fn builds_ytdlp_rate_limit_and_subtitle_args_cleanly() {
-        let args =
-            build_ytdlp_download_args(Some("137"), "video.%(ext)s".to_owned(), 5_242_880, true);
+        let args = build_ytdlp_download_args(
+            Some("137"),
+            "video.%(ext)s".to_owned(),
+            5_242_880,
+            true,
+            Some("socks5://127.0.0.1:1080"),
+        );
         assert!(args.windows(2).any(|w| w == ["-f", "137"]));
         assert!(args.windows(2).any(|w| w == ["--limit-rate", "5242880"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--proxy", "socks5://127.0.0.1:1080"]));
         assert!(args.contains(&"--write-subs".to_owned()));
         assert!(args.contains(&"--write-auto-subs".to_owned()));
         assert!(args.windows(2).any(|w| w == ["--convert-subs", "srt"]));
 
-        let unlimited = build_ytdlp_download_args(None, "media.%(ext)s".to_owned(), 0, false);
+        let unlimited =
+            build_ytdlp_download_args(None, "media.%(ext)s".to_owned(), 0, false, None);
         assert!(!unlimited.contains(&"-f".to_owned()));
         assert!(!unlimited.contains(&"--limit-rate".to_owned()));
+        assert!(!unlimited.contains(&"--proxy".to_owned()));
         assert!(!unlimited.contains(&"--write-subs".to_owned()));
 
         assert_eq!(subtitle_codec_for_container("mp4"), "mov_text");

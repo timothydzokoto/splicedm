@@ -1,3 +1,4 @@
+mod autostart;
 mod bridge;
 mod categories;
 mod db;
@@ -69,6 +70,37 @@ async fn set_speed_limit(
 #[tauri::command]
 fn set_max_concurrent_downloads(state: State<'_, DownloadManagerState>, max_concurrent: usize) {
     state.concurrency().set_max_concurrent(max_concurrent);
+}
+
+#[tauri::command]
+fn get_proxy_url(state: State<'_, DownloadManagerState>) -> Option<String> {
+    state.proxy_url()
+}
+
+#[tauri::command]
+fn set_proxy_url(
+    state: State<'_, DownloadManagerState>,
+    proxy_url: Option<String>,
+) -> Result<Option<String>, DownloadError> {
+    state.set_proxy_url(proxy_url)
+}
+
+#[tauri::command]
+fn get_autostart_enabled() -> Result<bool, DownloadError> {
+    autostart::is_autostart_enabled()
+}
+
+#[tauri::command]
+fn set_autostart_enabled(enabled: bool) -> Result<bool, DownloadError> {
+    autostart::set_autostart_enabled(enabled)
+}
+
+#[tauri::command]
+async fn force_start_download(
+    state: State<'_, DownloadManagerState>,
+    download_id: String,
+) -> Result<(), DownloadError> {
+    state.force_start_download(&download_id).await
 }
 
 #[tauri::command]
@@ -440,21 +472,25 @@ fn is_playlist_url(url: String) -> bool {
 #[tauri::command]
 async fn inspect_playlist(
     app: AppHandle,
+    state: State<'_, DownloadManagerState>,
     url: String,
     headers: Option<RequestHeaders>,
 ) -> Result<PlaylistInfo, DownloadError> {
     let req_headers = headers.unwrap_or_default();
-    engine_inspect_playlist(&app, &url, &req_headers).await
+    let proxy = state.proxy_url();
+    engine_inspect_playlist(&app, &url, &req_headers, proxy.as_deref()).await
 }
 
 #[tauri::command]
 async fn inspect_media_formats(
     app: AppHandle,
+    state: State<'_, DownloadManagerState>,
     url: String,
     headers: Option<RequestHeaders>,
 ) -> Result<MediaInfo, DownloadError> {
     let req_headers = headers.unwrap_or_default();
-    engine_inspect_media_formats(&app, &url, &req_headers).await
+    let proxy = state.proxy_url();
+    engine_inspect_media_formats(&app, &url, &req_headers, proxy.as_deref()).await
 }
 
 #[tauri::command]
@@ -515,7 +551,7 @@ async fn download_media_stream(
                     title: queued_title,
                 })
                 .await;
-            match concurrency.acquire_or_stop(&mut control_rx).await {
+            match concurrency.acquire_or_stop(&id, &mut control_rx).await {
                 Ok(p) => p,
                 Err(err) => {
                     if matches!(err, DownloadError::Cancelled) {
@@ -551,6 +587,7 @@ async fn download_media_stream(
             organize_by_category: organize_by_category.unwrap_or(true),
             embed_subtitles: embed_subtitles.unwrap_or(false),
             limit_bps: state.limiter().limit_bps(),
+            proxy_url: state.proxy_url(),
         },
         progress_tx,
         control_rx,
@@ -622,7 +659,7 @@ async fn start_download(
                     url: url.clone(),
                 })
                 .await;
-            match concurrency.acquire_or_stop(&mut control_rx).await {
+            match concurrency.acquire_or_stop(&id, &mut control_rx).await {
                 Ok(p) => p,
                 Err(err) => {
                     if matches!(err, DownloadError::Cancelled) {
@@ -641,8 +678,9 @@ async fn start_download(
         }
     };
 
+    let client = state.client();
     let result = download_file(
-        state.client(),
+        &client,
         state.db(),
         DownloadRequest {
             download_id: id.clone(),
@@ -705,7 +743,7 @@ async fn resume_download(
                     url: queued_url,
                 })
                 .await;
-            match concurrency.acquire_or_stop(&mut control_rx).await {
+            match concurrency.acquire_or_stop(&download_id, &mut control_rx).await {
                 Ok(p) => p,
                 Err(err) => {
                     if matches!(err, DownloadError::Cancelled) {
@@ -724,8 +762,9 @@ async fn resume_download(
         }
     };
 
+    let client = state.client();
     let result = engine_resume_download(
-        state.client(),
+        &client,
         state.db(),
         download_id.clone(),
         progress_tx,
@@ -883,6 +922,13 @@ pub fn run() {
 
             setup_system_tray(app)?;
 
+            // When auto-launched at OS boot with `--minimized`, start quietly in the system tray.
+            if std::env::args().any(|arg| arg == "--minimized") {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+            }
+
             let handle_for_handoff = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 while let Some(event) = handoff_rx.recv().await {
@@ -913,6 +959,11 @@ pub fn run() {
             get_engine_settings,
             set_speed_limit,
             set_max_concurrent_downloads,
+            get_proxy_url,
+            set_proxy_url,
+            get_autostart_enabled,
+            set_autostart_enabled,
+            force_start_download,
             get_ytdlp_version,
             update_ytdlp,
             register_native_host,

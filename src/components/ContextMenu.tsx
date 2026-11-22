@@ -10,6 +10,7 @@ import {
   Play,
   Trash2,
   X,
+  Zap,
 } from "lucide-react";
 import type { DownloadItemState } from "../types/download";
 
@@ -21,6 +22,7 @@ interface ContextMenuProps {
   onClose: () => void;
   onPause: () => void;
   onResume: () => void;
+  onForceStart: () => void;
   onCancel: () => void;
   onOpenFile: (path: string) => void;
   onReveal: (path: string) => void;
@@ -38,6 +40,7 @@ export function ContextMenu({
   onClose,
   onPause,
   onResume,
+  onForceStart,
   onCancel,
   onOpenFile,
   onReveal,
@@ -128,6 +131,20 @@ export function ContextMenu({
           </button>
           <div className="ctx-divider" />
         </>
+      )}
+
+      {item.status === "queued" && (
+        <button
+          type="button"
+          className="ctx-item"
+          onClick={() => {
+            onForceStart();
+            onClose();
+          }}
+        >
+          <Zap size={13} />
+          <span>Force Start Now</span>
+        </button>
       )}
 
       {canPause && (

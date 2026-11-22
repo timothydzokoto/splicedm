@@ -151,7 +151,7 @@ export function Sidebar({
         <img src="/logo.png" alt="SpliceDM" className="brand-logo" />
         <div className="brand-text">
           <span className="brand-name">SpliceDM</span>
-          <span className="brand-version">v0.4</span>
+          <span className="brand-version">v0.5</span>
         </div>
       </button>
 
