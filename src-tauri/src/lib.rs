@@ -11,14 +11,18 @@ mod throttle;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::ipc::Channel;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, Position, Size, State,
+    WebviewUrl, WebviewWindowBuilder, WindowEvent,
+};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -48,6 +52,220 @@ use crate::state::DownloadManagerState;
 pub struct EngineSettings {
     pub speed_limit_bps: u64,
     pub max_concurrent: usize,
+}
+
+/// Buffers browser handoffs that arrive during cold app launch before React mounts
+/// its `browser-handoff` listener, preventing dropped downloads on auto-launch.
+struct PendingHandoffQueue {
+    state: std::sync::Mutex<(bool, Vec<BrowserHandoffEvent>)>,
+}
+
+impl PendingHandoffQueue {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new((false, Vec::new())),
+        }
+    }
+
+    fn push_or_ready(&self, event: BrowserHandoffEvent) -> bool {
+        if let Ok(mut guard) = self.state.lock() {
+            if guard.0 {
+                true
+            } else {
+                guard.1.push(event);
+                false
+            }
+        } else {
+            true
+        }
+    }
+
+    fn mark_ready_and_drain(&self) -> Vec<BrowserHandoffEvent> {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.0 = true;
+            std::mem::take(&mut guard.1)
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+const MINI_WINDOW_WIDTH: f64 = 432.0;
+const MINI_WINDOW_DEFAULT_HEIGHT: f64 = 220.0;
+const MINI_WINDOW_MIN_HEIGHT: f64 = 124.0;
+const MINI_WINDOW_MAX_HEIGHT: f64 = 468.0;
+const MINI_WINDOW_MARGIN_X: f64 = 18.0;
+const MINI_WINDOW_MARGIN_Y: f64 = 56.0;
+const UI_PREFS_FILENAME: &str = "ui_prefs.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UiPrefsFile {
+    #[serde(default = "default_compact_handoff_mode")]
+    compact_handoff_mode: bool,
+}
+
+fn default_compact_handoff_mode() -> bool {
+    true
+}
+
+impl Default for UiPrefsFile {
+    fn default() -> Self {
+        Self {
+            compact_handoff_mode: true,
+        }
+    }
+}
+
+/// Persists compact floating mini-window preference so cold-start browser handoffs
+/// know whether to open `"mini"` or `"main"` even before React finishes mounting.
+struct MiniWindowPrefs {
+    compact_handoff_mode: AtomicBool,
+    prefs_path: PathBuf,
+}
+
+impl MiniWindowPrefs {
+    fn load(prefs_path: PathBuf) -> Self {
+        let initial = std::fs::read_to_string(&prefs_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<UiPrefsFile>(&raw).ok())
+            .unwrap_or_default();
+        Self {
+            compact_handoff_mode: AtomicBool::new(initial.compact_handoff_mode),
+            prefs_path,
+        }
+    }
+
+    fn is_compact_handoff(&self) -> bool {
+        self.compact_handoff_mode.load(Ordering::Relaxed)
+    }
+
+    fn set_compact_handoff(&self, enabled: bool) {
+        self.compact_handoff_mode.store(enabled, Ordering::Relaxed);
+        if let Some(parent) = self.prefs_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let payload = UiPrefsFile {
+            compact_handoff_mode: enabled,
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&payload) {
+            let _ = std::fs::write(&self.prefs_path, json);
+        }
+    }
+}
+
+fn clamp_mini_window_height(height: f64) -> f64 {
+    if !height.is_finite() {
+        return MINI_WINDOW_DEFAULT_HEIGHT;
+    }
+    height.clamp(MINI_WINDOW_MIN_HEIGHT, MINI_WINDOW_MAX_HEIGHT)
+}
+
+fn compute_mini_bottom_right_pos(
+    monitor_pos_x: f64,
+    monitor_pos_y: f64,
+    monitor_w: f64,
+    monitor_h: f64,
+    scale: f64,
+    win_w_logical: f64,
+    win_h_logical: f64,
+) -> (i32, i32) {
+    let safe_scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let win_w_phys = win_w_logical * safe_scale;
+    let win_h_phys = win_h_logical * safe_scale;
+    let margin_x = MINI_WINDOW_MARGIN_X * safe_scale;
+    let margin_y = MINI_WINDOW_MARGIN_Y * safe_scale;
+    let x = (monitor_pos_x + monitor_w - win_w_phys - margin_x).max(monitor_pos_x);
+    let y = (monitor_pos_y + monitor_h - win_h_phys - margin_y).max(monitor_pos_y);
+    (x.round() as i32, y.round() as i32)
+}
+
+#[tauri::command]
+fn take_pending_handoffs(
+    queue: State<'_, Arc<PendingHandoffQueue>>,
+) -> Vec<BrowserHandoffEvent> {
+    queue.mark_ready_and_drain()
+}
+
+#[tauri::command]
+fn get_compact_handoff_mode(prefs: State<'_, Arc<MiniWindowPrefs>>) -> bool {
+    prefs.is_compact_handoff()
+}
+
+#[tauri::command]
+fn set_compact_handoff_mode(
+    prefs: State<'_, Arc<MiniWindowPrefs>>,
+    enabled: bool,
+) -> Result<(), DownloadError> {
+    prefs.set_compact_handoff(enabled);
+    Ok(())
+}
+
+#[tauri::command]
+fn show_mini_window(app: AppHandle) -> Result<(), DownloadError> {
+    position_and_show_mini_window(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn hide_mini_window(app: AppHandle) -> Result<(), DownloadError> {
+    if let Some(win) = app.get_webview_window("mini") {
+        let _ = win.hide();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn resize_mini_window(app: AppHandle, height: f64) -> Result<(), DownloadError> {
+    let Some(win) = app.get_webview_window("mini") else {
+        return Ok(());
+    };
+    let clamped_h = clamp_mini_window_height(height);
+    let scale = win.scale_factor().unwrap_or(1.0);
+    let prev_pos = win.outer_position().ok();
+    let prev_size = win.outer_size().ok();
+
+    let _ = win.set_size(Size::Logical(LogicalSize::new(MINI_WINDOW_WIDTH, clamped_h)));
+
+    // Keep the bottom edge anchored smoothly when cards appear or disappear.
+    if let (Some(pos), Some(old_size)) = (prev_pos, prev_size) {
+        let new_h_phys = (clamped_h * scale).round() as i32;
+        let old_h_phys = old_size.height as i32;
+        let delta_y = old_h_phys - new_h_phys;
+        if delta_y != 0 {
+            let min_y = win
+                .current_monitor()
+                .ok()
+                .flatten()
+                .map(|m| m.position().y + (12.0 * scale).round() as i32)
+                .unwrap_or(0);
+            let next_y = (pos.y + delta_y).max(min_y);
+            let _ = win.set_position(Position::Physical(PhysicalPosition::new(pos.x, next_y)));
+        }
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+fn set_mini_always_on_top(app: AppHandle, pinned: bool) -> Result<(), DownloadError> {
+    if let Some(win) = app.get_webview_window("mini") {
+        let _ = win.set_always_on_top(pinned);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn open_main_from_mini(app: AppHandle) -> Result<(), DownloadError> {
+    if let Some(mini) = app.get_webview_window("mini") {
+        let _ = mini.hide();
+    }
+    show_main_window(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -848,10 +1066,84 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
+fn is_main_window_actively_visible(app: &AppHandle) -> bool {
+    app.get_webview_window("main")
+        .map(|win| {
+            let visible = win.is_visible().unwrap_or(false);
+            let minimized = win.is_minimized().unwrap_or(false);
+            visible && !minimized
+        })
+        .unwrap_or(false)
+}
+
+fn create_mini_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
+    if let Some(existing) = app.get_webview_window("mini") {
+        return Some(existing);
+    }
+
+    let builder = WebviewWindowBuilder::new(
+        app,
+        "mini",
+        WebviewUrl::App("index.html?view=mini".into()),
+    )
+    .title("SpliceDM — Active Transfers")
+    .inner_size(MINI_WINDOW_WIDTH, MINI_WINDOW_DEFAULT_HEIGHT)
+    .resizable(false)
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .shadow(true)
+    .visible(false);
+
+    builder.build().ok()
+}
+
+fn position_and_show_mini_window(app: &AppHandle) {
+    let Some(win) = create_mini_window(app) else {
+        show_main_window(app);
+        return;
+    };
+
+    let was_visible = win.is_visible().unwrap_or(false);
+    if !was_visible {
+        if let Ok(Some(monitor)) = win
+            .primary_monitor()
+            .or_else(|_| win.current_monitor())
+        {
+            let scale = monitor.scale_factor();
+            let current_h_logical = win
+                .outer_size()
+                .ok()
+                .map(|s| clamp_mini_window_height(s.height as f64 / scale.max(0.1)))
+                .unwrap_or(MINI_WINDOW_DEFAULT_HEIGHT);
+            let (x, y) = compute_mini_bottom_right_pos(
+                monitor.position().x as f64,
+                monitor.position().y as f64,
+                monitor.size().width as f64,
+                monitor.size().height as f64,
+                scale,
+                MINI_WINDOW_WIDTH,
+                current_h_logical,
+            );
+            let _ = win.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+        }
+    }
+
+    let _ = win.show();
+    let _ = win.unminimize();
+}
+
 fn setup_system_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let show_item = MenuItem::with_id(app, "tray-show", "Show SpliceDM", true, None::<&str>)?;
+    let mini_item = MenuItem::with_id(
+        app,
+        "tray-mini",
+        "Show Active Transfers",
+        true,
+        None::<&str>,
+    )?;
     let quit_item = MenuItem::with_id(app, "tray-quit", "Quit SpliceDM", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+    let menu = Menu::with_items(app, &[&show_item, &mini_item, &quit_item])?;
 
     let mut builder = TrayIconBuilder::with_id("splicedm-tray")
         .tooltip("SpliceDM — Download Manager")
@@ -859,6 +1151,7 @@ fn setup_system_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>>
         .show_menu_on_left_click(false)
         .on_menu_event(|app_handle, event| match event.id.as_ref() {
             "tray-show" => show_main_window(app_handle),
+            "tray-mini" => position_and_show_mini_window(app_handle),
             "tray-quit" => app_handle.exit(0),
             _ => {}
         })
@@ -897,6 +1190,7 @@ pub fn run() {
             let db_path = data_dir.join("splicedm.db");
             let bridge_config_path = data_dir.join(BRIDGE_CONFIG_FILENAME);
             let host_config_path = data_dir.join(HOST_CONFIG_FILENAME);
+            let ui_prefs_path = data_dir.join(UI_PREFS_FILENAME);
 
             // Persist current executable path so `splicedm-host` can auto-launch SpliceDM
             // when a Chrome download is intercepted while the desktop app is closed.
@@ -914,6 +1208,12 @@ pub fn run() {
                 .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
             app.manage(manager_state);
 
+            let handoff_queue = Arc::new(PendingHandoffQueue::new());
+            app.manage(Arc::clone(&handoff_queue));
+
+            let mini_prefs = Arc::new(MiniWindowPrefs::load(ui_prefs_path));
+            app.manage(Arc::clone(&mini_prefs));
+
             let (handoff_tx, mut handoff_rx) = mpsc::channel::<BrowserHandoffEvent>(64);
             let (bridge_server, mut extension_conn_rx) =
                 tauri::async_runtime::block_on(BridgeServer::start(bridge_config_path, handoff_tx))
@@ -922,7 +1222,11 @@ pub fn run() {
 
             setup_system_tray(app)?;
 
-            // When auto-launched at OS boot with `--minimized`, start quietly in the system tray.
+            // Pre-create the hidden compact floating mini-window so browser handoffs appear instantly.
+            let _ = create_mini_window(app.handle());
+
+            // When auto-launched at OS boot or by the native host with `--minimized`,
+            // keep the main library window hidden in the system tray.
             if std::env::args().any(|arg| arg == "--minimized") {
                 if let Some(win) = app.get_webview_window("main") {
                     let _ = win.hide();
@@ -930,10 +1234,20 @@ pub fn run() {
             }
 
             let handle_for_handoff = app.handle().clone();
+            let queue_for_handoff = Arc::clone(&handoff_queue);
+            let prefs_for_handoff = Arc::clone(&mini_prefs);
             tauri::async_runtime::spawn(async move {
                 while let Some(event) = handoff_rx.recv().await {
-                    let _ = handle_for_handoff.emit("browser-handoff", &event);
-                    show_main_window(&handle_for_handoff);
+                    if queue_for_handoff.push_or_ready(event.clone()) {
+                        let _ = handle_for_handoff.emit("browser-handoff", &event);
+                    }
+                    if is_main_window_actively_visible(&handle_for_handoff) {
+                        show_main_window(&handle_for_handoff);
+                    } else if prefs_for_handoff.is_compact_handoff() {
+                        position_and_show_mini_window(&handle_for_handoff);
+                    } else {
+                        show_main_window(&handle_for_handoff);
+                    }
                 }
             });
 
@@ -972,6 +1286,14 @@ pub fn run() {
             reveal_in_folder,
             compute_file_sha256,
             get_bridge_status,
+            take_pending_handoffs,
+            get_compact_handoff_mode,
+            set_compact_handoff_mode,
+            show_mini_window,
+            hide_mini_window,
+            resize_mini_window,
+            set_mini_always_on_top,
+            open_main_from_mini,
             detect_stream_url,
             is_playlist_url,
             inspect_playlist,
@@ -1031,6 +1353,68 @@ mod tests {
         assert!(chromium.contains("chrome-extension://nlainbdeimpdoacbbdgjfamooghpopoi/"));
         assert!(chromium.contains("\"com.splicedm.host\""));
         assert!(firefox.contains("\"splicedm@splicedm.app\""));
+        Ok(())
+    }
+
+    #[test]
+    fn buffers_cold_start_handoffs_until_frontend_ready() {
+        let queue = PendingHandoffQueue::new();
+        let ev1 = BrowserHandoffEvent {
+            handoff_id: "h1".to_owned(),
+            url: "https://cdn.example.com/master.m3u8".to_owned(),
+            filename: None,
+            headers: RequestHeaders::default(),
+            tab_url: Some("https://site.example/watch".to_owned()),
+            tab_title: Some("Movie".to_owned()),
+            is_media_stream: true,
+        };
+        let ev2 = BrowserHandoffEvent {
+            handoff_id: "h2".to_owned(),
+            url: "https://cdn.example.com/file.zip".to_owned(),
+            filename: Some("file.zip".to_owned()),
+            headers: RequestHeaders::default(),
+            tab_url: None,
+            tab_title: None,
+            is_media_stream: false,
+        };
+
+        // Before frontend mounts, handoffs are buffered rather than emitted into the void.
+        assert!(!queue.push_or_ready(ev1.clone()));
+        assert!(!queue.push_or_ready(ev2.clone()));
+
+        let drained = queue.mark_ready_and_drain();
+        assert_eq!(drained.len(), 2);
+        assert_eq!(drained[0].handoff_id, "h1");
+        assert_eq!(drained[1].handoff_id, "h2");
+
+        // Subsequent calls drain empty and new handoffs emit live immediately.
+        assert!(queue.mark_ready_and_drain().is_empty());
+        assert!(queue.push_or_ready(ev1));
+    }
+
+    #[test]
+    fn clamps_mini_window_geometry_and_persists_compact_pref()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(clamp_mini_window_height(40.0), MINI_WINDOW_MIN_HEIGHT);
+        assert_eq!(clamp_mini_window_height(999.0), MINI_WINDOW_MAX_HEIGHT);
+        assert_eq!(clamp_mini_window_height(f64::NAN), MINI_WINDOW_DEFAULT_HEIGHT);
+        assert_eq!(clamp_mini_window_height(260.0), 260.0);
+
+        let (x, y) =
+            compute_mini_bottom_right_pos(0.0, 0.0, 1920.0, 1080.0, 1.0, MINI_WINDOW_WIDTH, 220.0);
+        assert_eq!(x, (1920.0 - MINI_WINDOW_WIDTH - MINI_WINDOW_MARGIN_X) as i32);
+        assert_eq!(y, (1080.0 - 220.0 - MINI_WINDOW_MARGIN_Y) as i32);
+
+        let dir = tempfile::tempdir()?;
+        let prefs_path = dir.path().join(UI_PREFS_FILENAME);
+        let prefs = MiniWindowPrefs::load(prefs_path.clone());
+        assert!(prefs.is_compact_handoff());
+
+        prefs.set_compact_handoff(false);
+        assert!(!prefs.is_compact_handoff());
+
+        let reloaded = MiniWindowPrefs::load(prefs_path);
+        assert!(!reloaded.is_compact_handoff());
         Ok(())
     }
 }

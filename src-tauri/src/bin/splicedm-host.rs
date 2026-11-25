@@ -13,7 +13,7 @@ use splicedm_lib::protocol::{
 };
 
 const BRIDGE_IO_TIMEOUT: Duration = Duration::from_secs(3);
-const AUTO_LAUNCH_WAIT: Duration = Duration::from_secs(7);
+const AUTO_LAUNCH_WAIT: Duration = Duration::from_secs(12);
 const AUTO_LAUNCH_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 fn connect_bridge() -> Result<(TcpStream, BridgeConfig), NativeResponse> {
@@ -76,7 +76,11 @@ fn try_auto_launch_and_connect() -> Result<(TcpStream, BridgeConfig), NativeResp
     })?;
 
     let mut cmd = Command::new(&exe_path);
-    cmd.stdin(Stdio::null())
+    // Launch with `--minimized` so cold-start browser handoffs do not flash the
+    // full main window; the desktop app opens the compact floating mini-window
+    // (or the main window if compact mode is disabled) once the handoff arrives.
+    cmd.arg("--minimized")
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 

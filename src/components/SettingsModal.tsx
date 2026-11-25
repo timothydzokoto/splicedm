@@ -41,6 +41,10 @@ interface SettingsModalProps {
   onMaxConcurrentChange: (max: number) => void;
   organizeByCategory: boolean;
   onToggleOrganize: (checked: boolean) => void;
+  compactHandoff: boolean;
+  onToggleCompactHandoff: (checked: boolean) => void;
+  autoCloseMini: boolean;
+  onToggleAutoCloseMini: (checked: boolean) => void;
   clipboardMonitor: boolean;
   onToggleClipboardMonitor: (checked: boolean) => void;
   proxyUrl: string;
@@ -63,6 +67,10 @@ export function SettingsModal({
   onMaxConcurrentChange,
   organizeByCategory,
   onToggleOrganize,
+  compactHandoff,
+  onToggleCompactHandoff,
+  autoCloseMini,
+  onToggleAutoCloseMini,
   clipboardMonitor,
   onToggleClipboardMonitor,
   proxyUrl,
@@ -335,6 +343,46 @@ export function SettingsModal({
                   />
                 </label>
               </div>
+
+              <div className="setting-group">
+                <label className="switch-row">
+                  <div>
+                    <div className="setting-label">
+                      Compact floating window for browser downloads
+                    </div>
+                    <div className="setting-hint">
+                      Shows a small active-transfer card when SpliceDM is closed or minimized
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    className="toggle-input"
+                    checked={compactHandoff}
+                    onChange={(e) => onToggleCompactHandoff(e.target.checked)}
+                  />
+                </label>
+              </div>
+
+              {compactHandoff && (
+                <div className="setting-group">
+                  <label className="switch-row">
+                    <div>
+                      <div className="setting-label">
+                        Auto-close progress window when finished
+                      </div>
+                      <div className="setting-hint">
+                        Hides the floating window to the tray shortly after the last download completes
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      className="toggle-input"
+                      checked={autoCloseMini}
+                      onChange={(e) => onToggleAutoCloseMini(e.target.checked)}
+                    />
+                  </label>
+                </div>
+              )}
 
               <div className="setting-group">
                 <label className="switch-row">

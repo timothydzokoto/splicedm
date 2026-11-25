@@ -8,7 +8,7 @@ import {
   type FormEvent,
 } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { emitTo, listen } from "@tauri-apps/api/event";
 import {
   ArrowDownToLine,
   CheckCircle2,
@@ -43,6 +43,8 @@ import type {
   MediaDownloadEvent,
   MediaDownloadResult,
   MediaInfo,
+  MiniWindowAction,
+  MiniWindowSnapshot,
   PlaylistEntry,
   PlaylistInfo,
   PlaylistQualityPreset,
@@ -63,6 +65,8 @@ const SCHEDULE_STORAGE_KEY = "splicedm.schedule";
 const NOTIFY_STORAGE_KEY = "splicedm.notify";
 const PROXY_STORAGE_KEY = "splicedm.proxyUrl";
 const CLIPBOARD_MONITOR_STORAGE_KEY = "splicedm.clipboardMonitor";
+const COMPACT_HANDOFF_STORAGE_KEY = "splicedm.compactHandoff";
+const AUTO_CLOSE_MINI_STORAGE_KEY = "splicedm.autoCloseMini";
 
 const DOWNLOADABLE_URL_EXT =
   /\.(zip|rar|7z|tar|gz|tgz|bz2|xz|iso|img|exe|msi|dmg|pkg|deb|rpm|appimage|apk|bin|pdf|mp4|mkv|webm|mov|avi|mp3|flac|wav|m4a|m3u8|mpd)(\?|$)/i;
@@ -187,6 +191,23 @@ export default function App() {
       return false;
     }
   });
+  const [compactHandoff, setCompactHandoff] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(COMPACT_HANDOFF_STORAGE_KEY) !== "false";
+    } catch {
+      return true;
+    }
+  });
+  const [autoCloseMini, setAutoCloseMini] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(AUTO_CLOSE_MINI_STORAGE_KEY) !== "false";
+    } catch {
+      return true;
+    }
+  });
+  const [miniCompletedIds, setMiniCompletedIds] = useState<string[]>([]);
+  const [miniPausedIds, setMiniPausedIds] = useState<string[]>([]);
+  const [inspectingUrl, setInspectingUrl] = useState<string | null>(null);
   const [clipboardCandidate, setClipboardCandidate] = useState<string | null>(null);
   const [schedule, setSchedule] = useState<ScheduleConfig>(() => {
     try {
@@ -238,6 +259,7 @@ export default function App() {
   const [selectedFormatId, setSelectedFormatId] = useState<string>("");
 
   const urlInputRef = useRef<HTMLInputElement | null>(null);
+  const urlRef = useRef(url);
   const outputDirRef = useRef(outputDir);
   const segmentCountRef = useRef(segmentCount);
   const organizeRef = useRef(organizeByCategory);
@@ -246,8 +268,10 @@ export default function App() {
   const dragDepthRef = useRef(0);
   const aggregateSpeedRef = useRef(0);
   const lastClipboardSeenRef = useRef<string>("");
+  const handledHandoffIdsRef = useRef<Set<string>>(new Set());
   const lastStartFiredRef = useRef<string>("");
   const lastStopFiredRef = useRef<string>("");
+  urlRef.current = url;
   outputDirRef.current = outputDir;
   segmentCountRef.current = segmentCount;
   organizeRef.current = organizeByCategory;
@@ -329,6 +353,32 @@ export default function App() {
       // Ignore storage errors.
     }
   }
+
+  function handleToggleCompactHandoff(checked: boolean) {
+    setCompactHandoff(checked);
+    try {
+      localStorage.setItem(COMPACT_HANDOFF_STORAGE_KEY, String(checked));
+    } catch {
+      // Ignore storage errors.
+    }
+    void invoke("set_compact_handoff_mode", { enabled: checked }).catch(() => {});
+  }
+
+  function handleToggleAutoCloseMini(checked: boolean) {
+    setAutoCloseMini(checked);
+    try {
+      localStorage.setItem(AUTO_CLOSE_MINI_STORAGE_KEY, String(checked));
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
+  const markMiniCompleted = useCallback((downloadId: string) => {
+    setMiniPausedIds((prev) => prev.filter((id) => id !== downloadId));
+    setMiniCompletedIds((prev) =>
+      prev.includes(downloadId) ? prev : [downloadId, ...prev.slice(0, 9)],
+    );
+  }, []);
 
   async function handleProxyUrlApply(rawProxy: string) {
     const trimmed = rawProxy.trim();
@@ -760,6 +810,7 @@ export default function App() {
           errorMessage: null,
         }));
         notifyDownloadCompleted(result.fileName);
+        markMiniCompleted(downloadId);
       } catch (err) {
         const payload = err as Partial<DownloadErrorPayload>;
         if (payload?.code === "PAUSED") {
@@ -790,7 +841,7 @@ export default function App() {
 
   const handleInspectPlaylist = useCallback(
     async (targetUrl?: string, headers?: RequestHeaders | null) => {
-      const trimmed = (targetUrl ?? url).trim();
+      const trimmed = (targetUrl ?? urlRef.current).trim();
       if (!trimmed) return;
 
       setFormError(null);
@@ -815,16 +866,17 @@ export default function App() {
         setInspecting(false);
       }
     },
-    [url],
+    [],
   );
 
   const handleInspectMedia = useCallback(
     async (targetUrl?: string, headers?: RequestHeaders | null) => {
-      const trimmed = (targetUrl ?? url).trim();
+      const trimmed = (targetUrl ?? urlRef.current).trim();
       if (!trimmed) return;
 
       setFormError(null);
       setInspecting(true);
+      setInspectingUrl(trimmed);
       setMediaInfo(null);
       setMediaHeaders(headers ?? null);
 
@@ -839,9 +891,10 @@ export default function App() {
         setFormError(extractErrorMessage(err));
       } finally {
         setInspecting(false);
+        setInspectingUrl(null);
       }
     },
-    [url],
+    [],
   );
 
   useEffect(() => {
@@ -860,9 +913,10 @@ export default function App() {
       .then((status) => setBridgeStatus(status))
       .catch(() => {});
 
-    // Sync persisted engine limits & proxy to the Rust backend on startup.
+    // Sync persisted engine limits, proxy, and compact handoff pref to Rust on startup.
     void invoke("set_speed_limit", { bytesPerSec: speedLimitBps }).catch(() => {});
     void invoke("set_max_concurrent_downloads", { maxConcurrent }).catch(() => {});
+    void invoke("set_compact_handoff_mode", { enabled: compactHandoff }).catch(() => {});
     if (proxyUrl.trim()) {
       void invoke("set_proxy_url", { proxyUrl: proxyUrl.trim() }).catch(() => {});
     }
@@ -870,8 +924,14 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const unlistenHandoff = listen<BrowserHandoffEvent>("browser-handoff", (event) => {
-      const handoff = event.payload;
+    let disposed = false;
+
+    const processHandoff = (handoff: BrowserHandoffEvent) => {
+      if (handledHandoffIdsRef.current.has(handoff.handoffId)) {
+        return;
+      }
+      handledHandoffIdsRef.current.add(handoff.handoffId);
+
       if (handoff.isMediaStream) {
         setUrl(handoff.url);
         void handleInspectMedia(handoff.url, handoff.headers);
@@ -883,6 +943,26 @@ export default function App() {
           tabUrl: handoff.tabUrl,
         });
       }
+    };
+
+    const unlistenHandoff = listen<BrowserHandoffEvent>("browser-handoff", (event) => {
+      processHandoff(event.payload);
+    });
+
+    // After attaching the live listener, atomically mark the frontend ready and drain
+    // any cold-start handoffs buffered while SpliceDM was auto-launching.
+    void unlistenHandoff.then(async () => {
+      if (disposed) return;
+      try {
+        const buffered = await invoke<BrowserHandoffEvent[]>("take_pending_handoffs");
+        if (!disposed) {
+          for (const handoff of buffered) {
+            processHandoff(handoff);
+          }
+        }
+      } catch {
+        // Ignore if unavailable outside Tauri runtime.
+      }
     });
 
     const unlistenStatus = listen<boolean>("bridge-extension-status", (event) => {
@@ -892,6 +972,7 @@ export default function App() {
     });
 
     return () => {
+      disposed = true;
       void unlistenHandoff.then((unlisten) => unlisten());
       void unlistenStatus.then((unlisten) => unlisten());
     };
@@ -1020,6 +1101,7 @@ export default function App() {
           errorMessage: null,
         }));
         notifyDownloadCompleted(result.fileName);
+        markMiniCompleted(downloadId);
       } catch (err) {
         const payload = err as Partial<DownloadErrorPayload>;
         if (payload?.code === "CANCELLED") {
@@ -1177,6 +1259,8 @@ export default function App() {
         status: "completed",
         errorMessage: null,
       }));
+      notifyDownloadCompleted(result.fileName);
+      markMiniCompleted(downloadId);
     } catch (err) {
       const payload = err as Partial<DownloadErrorPayload>;
       if (payload?.code === "PAUSED") {
@@ -1523,6 +1607,173 @@ export default function App() {
 
   aggregateSpeedRef.current = stats.aggregateSpeedBps;
 
+  // Build snapshot for the compact floating mini-window and sync it reactively.
+  const miniSnapshot: MiniWindowSnapshot = useMemo(() => {
+    const activeItems = downloads.filter(isItemActive);
+    const pausedItems = miniPausedIds
+      .map((id) => downloads.find((d) => d.id === id && d.status === "paused"))
+      .filter((d): d is DownloadItemState => Boolean(d));
+    const recentCompleted = miniCompletedIds
+      .map((id) => downloads.find((d) => d.id === id && d.status === "completed"))
+      .filter((d): d is DownloadItemState => Boolean(d));
+    return {
+      theme,
+      activeItems,
+      pausedItems,
+      recentCompleted,
+      inspecting,
+      inspectingUrl,
+      mediaInfo,
+      selectedFormatId,
+      embedSubtitles,
+      aggregateSpeedBps: stats.aggregateSpeedBps,
+      autoCloseMini,
+      formError,
+    };
+  }, [
+    autoCloseMini,
+    downloads,
+    embedSubtitles,
+    formError,
+    inspecting,
+    inspectingUrl,
+    mediaInfo,
+    miniCompletedIds,
+    miniPausedIds,
+    selectedFormatId,
+    stats.aggregateSpeedBps,
+    theme,
+  ]);
+
+  const miniSnapshotRef = useRef<MiniWindowSnapshot>(miniSnapshot);
+  miniSnapshotRef.current = miniSnapshot;
+
+  const miniHandlersRef = useRef({
+    confirmMediaFormat: () => void handleStartMediaDownload(),
+    cancelMediaFormat: () => {
+      setMediaInfo(null);
+      setMediaHeaders(null);
+    },
+    pauseFromMini: (downloadId: string) => {
+      setMiniPausedIds((prev) => (prev.includes(downloadId) ? prev : [downloadId, ...prev]));
+      void handlePause(downloadId);
+    },
+    resumeFromMini: (downloadId: string) => {
+      setMiniPausedIds((prev) => prev.filter((id) => id !== downloadId));
+      void handleResume(downloadId);
+    },
+    toggleEmbedSubtitles: handleToggleEmbedSubtitles,
+  });
+  miniHandlersRef.current = {
+    confirmMediaFormat: () => void handleStartMediaDownload(),
+    cancelMediaFormat: () => {
+      setMediaInfo(null);
+      setMediaHeaders(null);
+    },
+    pauseFromMini: (downloadId: string) => {
+      setMiniPausedIds((prev) => (prev.includes(downloadId) ? prev : [downloadId, ...prev]));
+      void handlePause(downloadId);
+    },
+    resumeFromMini: (downloadId: string) => {
+      setMiniPausedIds((prev) => prev.filter((id) => id !== downloadId));
+      void handleResume(downloadId);
+    },
+    toggleEmbedSubtitles: handleToggleEmbedSubtitles,
+  };
+
+  // Throttled broadcast of mini-window snapshots (immediate when structure/modals change).
+  const lastMiniEmitRef = useRef<number>(0);
+  const pendingMiniTimerRef = useRef<number | null>(null);
+  const lastMiniStructuralKeyRef = useRef<string>("");
+
+  useEffect(() => {
+    const structuralKey = [
+      miniSnapshot.theme,
+      miniSnapshot.inspecting ? "1" : "0",
+      miniSnapshot.mediaInfo?.url ?? "",
+      miniSnapshot.selectedFormatId,
+      miniSnapshot.embedSubtitles ? "1" : "0",
+      miniSnapshot.autoCloseMini ? "1" : "0",
+      miniSnapshot.formError ?? "",
+      miniSnapshot.activeItems.map((i) => `${i.id}:${i.status}`).join(","),
+      miniSnapshot.pausedItems.map((i) => i.id).join(","),
+      miniSnapshot.recentCompleted.map((i) => i.id).join(","),
+    ].join("|");
+
+    const isStructuralChange = structuralKey !== lastMiniStructuralKeyRef.current;
+    lastMiniStructuralKeyRef.current = structuralKey;
+
+    const emitNow = () => {
+      lastMiniEmitRef.current = Date.now();
+      void emitTo("mini", "mini-state", miniSnapshotRef.current).catch(() => {});
+    };
+
+    const elapsed = Date.now() - lastMiniEmitRef.current;
+    if (isStructuralChange || elapsed >= 120) {
+      if (pendingMiniTimerRef.current !== null) {
+        window.clearTimeout(pendingMiniTimerRef.current);
+        pendingMiniTimerRef.current = null;
+      }
+      emitNow();
+    } else if (pendingMiniTimerRef.current === null) {
+      pendingMiniTimerRef.current = window.setTimeout(() => {
+        pendingMiniTimerRef.current = null;
+        emitNow();
+      }, 120 - elapsed);
+    }
+  }, [miniSnapshot]);
+
+  useEffect(() => {
+    return () => {
+      if (pendingMiniTimerRef.current !== null) {
+        window.clearTimeout(pendingMiniTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Listen for actions dispatched from the compact floating mini-window.
+  useEffect(() => {
+    const unlistenPromise = listen<MiniWindowAction>("mini-action", (event) => {
+      const action = event.payload;
+      switch (action.type) {
+        case "requestSync":
+          void emitTo("mini", "mini-state", miniSnapshotRef.current).catch(() => {});
+          break;
+        case "selectFormat":
+          setSelectedFormatId(action.formatId);
+          break;
+        case "toggleEmbedSubtitles":
+          miniHandlersRef.current.toggleEmbedSubtitles(action.checked);
+          break;
+        case "confirmMediaFormat":
+          miniHandlersRef.current.confirmMediaFormat();
+          break;
+        case "cancelMediaFormat":
+          miniHandlersRef.current.cancelMediaFormat();
+          break;
+        case "pauseFromMini":
+          miniHandlersRef.current.pauseFromMini(action.downloadId);
+          break;
+        case "resumeFromMini":
+          miniHandlersRef.current.resumeFromMini(action.downloadId);
+          break;
+        case "dismissPaused":
+          setMiniPausedIds((prev) => prev.filter((id) => id !== action.downloadId));
+          break;
+        case "dismissRecent":
+          setMiniCompletedIds((prev) => prev.filter((id) => id !== action.downloadId));
+          break;
+        case "clearFormError":
+          setFormError(null);
+          break;
+      }
+    });
+
+    return () => {
+      void unlistenPromise.then((unlisten) => unlisten());
+    };
+  }, []);
+
   const contextMenuItem = contextMenu
     ? downloads.find((d) => d.id === contextMenu.itemId) ?? null
     : null;
@@ -1860,6 +2111,10 @@ export default function App() {
           onMaxConcurrentChange={handleMaxConcurrentChange}
           organizeByCategory={organizeByCategory}
           onToggleOrganize={handleToggleOrganize}
+          compactHandoff={compactHandoff}
+          onToggleCompactHandoff={handleToggleCompactHandoff}
+          autoCloseMini={autoCloseMini}
+          onToggleAutoCloseMini={handleToggleAutoCloseMini}
           clipboardMonitor={clipboardMonitor}
           onToggleClipboardMonitor={handleToggleClipboardMonitor}
           proxyUrl={proxyUrl}

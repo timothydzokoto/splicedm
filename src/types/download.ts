@@ -314,3 +314,30 @@ export interface DownloadItemState {
   status: UiDownloadStatus;
   errorMessage: string | null;
 }
+
+export interface MiniWindowSnapshot {
+  theme: "dark" | "light";
+  activeItems: DownloadItemState[];
+  pausedItems: DownloadItemState[];
+  recentCompleted: DownloadItemState[];
+  inspecting: boolean;
+  inspectingUrl: string | null;
+  mediaInfo: MediaInfo | null;
+  selectedFormatId: string;
+  embedSubtitles: boolean;
+  aggregateSpeedBps: number;
+  autoCloseMini: boolean;
+  formError: string | null;
+}
+
+export type MiniWindowAction =
+  | { type: "requestSync" }
+  | { type: "selectFormat"; formatId: string }
+  | { type: "toggleEmbedSubtitles"; checked: boolean }
+  | { type: "confirmMediaFormat" }
+  | { type: "cancelMediaFormat" }
+  | { type: "pauseFromMini"; downloadId: string }
+  | { type: "resumeFromMini"; downloadId: string }
+  | { type: "dismissPaused"; downloadId: string }
+  | { type: "dismissRecent"; downloadId: string }
+  | { type: "clearFormError" };
