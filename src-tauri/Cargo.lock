@@ -3491,7 +3491,7 @@ dependencies = [
 
 [[package]]
 name = "splicedm"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "futures-util",
  "reqwest 0.12.28",

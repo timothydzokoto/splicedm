@@ -1,7 +1,7 @@
 {
   "name": "splicedm",
   "private": true,
-  "version": "0.5.0",
+  "version": "0.5.1",
   "author": "Timothy Dzokoto",
   "homepage": "https://github.com/timothydzokoto",
   "type": "module",

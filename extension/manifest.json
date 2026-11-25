@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "SpliceDM Browser Companion",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "author": "Timothy Dzokoto",
   "homepage_url": "https://github.com/timothydzokoto",
   "description": "Intercepts file downloads, sniffs HLS/DASH streams, and adds a floating video download button for SpliceDM.",

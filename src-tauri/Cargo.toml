@@ -1,6 +1,6 @@
 [package]
 name = "splicedm"
-version = "0.5.0"
+version = "0.5.1"
 description = "SpliceDM — High-performance cross-platform Internet Download Manager"
 authors = ["Timothy Dzokoto"]
 homepage = "https://github.com/timothydzokoto"
