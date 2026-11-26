@@ -105,7 +105,13 @@ jobs:
             ### Quick Setup
             1. Install & launch **SpliceDM**.
             2. Unzip `splicedm-extension-*.zip` and load it unpacked in `chrome://extensions` (Developer mode).
-            3. Copy the 32-character Extension ID and paste it into **SpliceDM → Settings → Browser Extension Host → Register Host**.
+            3. Copy the 32-character Extension ID and paste it into **SpliceDM → Settings → Integrations → Browser Extension Host → Register Host**.
+
+            ### macOS First Launch Note
+            SpliceDM macOS builds are currently unsigned (no paid Apple Developer certificate). If macOS warns that *"SpliceDM"* or *"Python.framework" is damaged*, run once in Terminal after dragging SpliceDM to Applications:
+            ```bash
+            xattr -dr com.apple.quarantine /Applications/SpliceDM.app
+            ```
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.tauri_args }}

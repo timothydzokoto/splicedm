@@ -34,6 +34,42 @@ fn new_tokio_command(program: &Path) -> TokioCommand {
     cmd
 }
 
+#[cfg(target_os = "macos")]
+async fn clear_macos_quarantine(path: &Path) {
+    let _ = TokioCommand::new("/usr/bin/xattr")
+        .args(["-d", "com.apple.quarantine"])
+        .arg(path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn clear_macos_quarantine(_path: &Path) {}
+
+/// Copies a binary using raw byte I/O (never preserving macOS extended attributes such as
+/// `com.apple.quarantine`, which causes Gatekeeper to flag PyInstaller's `Python.framework`
+/// inside `yt-dlp_macos` as "damaged").
+async fn copy_binary_without_xattrs(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut reader = fs::File::open(src).await?;
+    let tmp_path = dst.with_extension("tmp");
+    let mut writer = fs::File::create(&tmp_path).await?;
+    tokio::io::copy(&mut reader, &mut writer).await?;
+    writer.sync_all().await?;
+    drop(writer);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755)).await;
+    }
+
+    fs::rename(&tmp_path, dst).await?;
+    clear_macos_quarantine(dst).await;
+    Ok(())
+}
+
 /// Resolves a writable `yt-dlp` binary inside `<app_data_dir>/bin/` so `yt-dlp -U`
 /// self-updates succeed even when SpliceDM is installed in a read-only directory.
 /// Seeds the binary from the bundled sidecar next to the app executable on first use.
@@ -52,31 +88,27 @@ async fn resolve_writable_ytdlp(app: &AppHandle) -> Result<PathBuf, DownloadErro
     let writable_path = bin_dir.join(bin_name);
 
     if fs::try_exists(&writable_path).await.unwrap_or(false) {
+        clear_macos_quarantine(&writable_path).await;
         return Ok(writable_path);
     }
 
-    let bundled = find_bundled_ytdlp(bin_name).ok_or_else(|| DownloadError::Sidecar {
+    let bundled = find_bundled_sidecar("yt-dlp", bin_name).ok_or_else(|| DownloadError::Sidecar {
         binary: "yt-dlp",
         message: "Bundled yt-dlp binary not found next to application executable".to_owned(),
     })?;
 
     if fs::create_dir_all(&bin_dir).await.is_ok()
-        && fs::copy(&bundled, &writable_path).await.is_ok()
+        && copy_binary_without_xattrs(&bundled, &writable_path).await.is_ok()
     {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&writable_path, std::fs::Permissions::from_mode(0o755))
-                .await;
-        }
         return Ok(writable_path);
     }
 
     // Graceful fallback if app_data_dir is somehow unwritable.
+    clear_macos_quarantine(&bundled).await;
     Ok(bundled)
 }
 
-fn find_bundled_ytdlp(bin_name: &str) -> Option<PathBuf> {
+fn find_bundled_sidecar(prefix: &str, bin_name: &str) -> Option<PathBuf> {
     let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
     let direct = exe_dir.join(bin_name);
     if direct.exists() {
@@ -87,7 +119,7 @@ fn find_bundled_ytdlp(bin_name: &str) -> Option<PathBuf> {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if name_str.starts_with("yt-dlp") && entry.path().is_file() {
+        if name_str.starts_with(prefix) && entry.path().is_file() {
             return Some(entry.path());
         }
     }
@@ -149,6 +181,8 @@ pub async fn update_ytdlp(app: &AppHandle) -> Result<String, DownloadError> {
             message: detail,
         });
     }
+
+    clear_macos_quarantine(&ytdlp).await;
 
     let summary = stdout
         .lines()
@@ -1503,6 +1537,17 @@ async fn run_ffmpeg_sidecar(
     args: Vec<String>,
     control_rx: &mut watch::Receiver<ControlSignal>,
 ) -> Result<(), DownloadError> {
+    if let Some(bundled_ffmpeg) = find_bundled_sidecar(
+        "ffmpeg",
+        if cfg!(target_os = "windows") {
+            "ffmpeg.exe"
+        } else {
+            "ffmpeg"
+        },
+    ) {
+        clear_macos_quarantine(&bundled_ffmpeg).await;
+    }
+
     let sidecar = app
         .shell()
         .sidecar("ffmpeg")

@@ -484,6 +484,12 @@ fn register_native_host(app: AppHandle, extension_id: String) -> Result<String, 
     #[cfg(target_os = "macos")]
     {
         let _ = &app;
+        // Strip macOS Gatekeeper quarantine from the bundled native host binary so Chrome can launch it.
+        let _ = std::process::Command::new("/usr/bin/xattr")
+            .args(["-d", "com.apple.quarantine"])
+            .arg(&host_bin)
+            .status();
+
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .ok_or(DownloadError::NoSystemDir("HOME"))?;
