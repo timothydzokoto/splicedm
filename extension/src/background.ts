@@ -11,6 +11,10 @@ import type {
 const NATIVE_HOST_NAME = "com.splicedm.host";
 const STORAGE_INTERCEPT_KEY = "interceptEnabled";
 const STORAGE_OVERLAY_KEY = "videoOverlayEnabled";
+const STORAGE_IGNORED_DOMAINS_KEY = "ignoredDomains";
+const STORAGE_IGNORED_EXTENSIONS_KEY = "ignoredExtensions";
+const CONTEXT_MENU_TARGET_ID = "splicedm-download-target";
+const CONTEXT_MENU_PAGE_ID = "splicedm-download-page";
 const RECONNECT_ALARM = "splicedm-reconnect";
 const MAX_STREAMS_PER_TAB = 25;
 const MAX_DOWNLOAD_AGE_MS = 30_000;
@@ -122,16 +126,128 @@ async function handleCredentialRefreshRequest(
   }
 }
 
+function registerContextMenus(): void {
+  if (!chrome.contextMenus) return;
+  chrome.contextMenus.removeAll(() => {
+    void chrome.runtime.lastError;
+    chrome.contextMenus.create(
+      {
+        id: CONTEXT_MENU_TARGET_ID,
+        title: "Download with SpliceDM",
+        contexts: ["link", "video", "audio", "image"],
+      },
+      () => void chrome.runtime.lastError,
+    );
+    chrome.contextMenus.create(
+      {
+        id: CONTEXT_MENU_PAGE_ID,
+        title: "Send Page Video to SpliceDM",
+        contexts: ["page"],
+      },
+      () => void chrome.runtime.lastError,
+    );
+  });
+}
+
 // Keepalive alarm ensures the MV3 service worker re-attaches when SpliceDM desktop starts.
 chrome.runtime.onInstalled.addListener(() => {
   void chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: 1 });
+  registerContextMenus();
   ensureRecoverySubscription();
 });
 
 chrome.runtime.onStartup.addListener(() => {
   void chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: 1 });
+  registerContextMenus();
   ensureRecoverySubscription();
 });
+
+if (chrome.contextMenus) {
+  chrome.contextMenus.onClicked.addListener((info, tab) => {
+    void handleContextMenuClick(info, tab);
+  });
+}
+
+async function handleContextMenuClick(
+  info: chrome.contextMenus.OnClickData,
+  tab?: chrome.tabs.Tab,
+): Promise<void> {
+  ensureRecoverySubscription();
+  const tabId = tab?.id;
+  const tabUrl = info.pageUrl || tab?.url;
+  const tabTitle = tab?.title;
+
+  if (info.menuItemId === CONTEXT_MENU_PAGE_ID) {
+    if (!tabUrl || !/^https?:\/\//i.test(tabUrl)) return;
+    if (tabId !== undefined && !isKnownVideoSite(tabUrl)) {
+      const streams = await getTabStreams(tabId);
+      const preferred =
+        streams.find((s) => /master|playlist|index/i.test(s.url)) ?? streams[0];
+      if (preferred) {
+        try {
+          await sendNative({
+            type: "handoffDownload",
+            url: preferred.url,
+            headers: preferred.headers,
+            tabUrl: preferred.tabUrl ?? tabUrl,
+            tabTitle: preferred.tabTitle ?? tabTitle,
+            isMediaStream: true,
+          });
+          return;
+        } catch {
+          return;
+        }
+      }
+    }
+
+    const cookie = await collectCookiesForUrl(tabUrl);
+    try {
+      await sendNative({
+        type: "handoffDownload",
+        url: tabUrl,
+        headers: {
+          cookie,
+          userAgent: navigator.userAgent,
+          referer: tabUrl,
+        },
+        tabUrl,
+        tabTitle,
+        isMediaStream: true,
+      });
+    } catch {
+      // Desktop host unavailable.
+    }
+    return;
+  }
+
+  if (info.menuItemId === CONTEXT_MENU_TARGET_ID) {
+    const rawTarget = info.linkUrl || info.srcUrl;
+    if (!rawTarget || !/^https?:\/\//i.test(rawTarget)) return;
+
+    const isMediaStream =
+      isKnownVideoSite(rawTarget) ||
+      Boolean(classifyMediaStream(rawTarget)) ||
+      (info.mediaType === "video" && /\.(m3u8|mpd)(\?|$)/i.test(rawTarget));
+
+    const cookie = await collectCookiesForUrl(rawTarget);
+    try {
+      await sendNative({
+        type: "handoffDownload",
+        url: rawTarget,
+        headers: {
+          cookie,
+          userAgent: navigator.userAgent,
+          referer: info.frameUrl || tabUrl,
+        },
+        tabUrl,
+        tabTitle,
+        isMediaStream,
+      });
+    } catch {
+      // Desktop host unavailable.
+    }
+  }
+}
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === RECONNECT_ALARM) {
@@ -163,6 +279,97 @@ async function isInterceptEnabled(): Promise<boolean> {
 async function isVideoOverlayEnabled(): Promise<boolean> {
   const data = await chrome.storage.local.get(STORAGE_OVERLAY_KEY);
   return data[STORAGE_OVERLAY_KEY] !== false;
+}
+
+function normalizeDomainList(list: unknown): string[] {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set<string>();
+  for (const raw of list) {
+    if (typeof raw !== "string") continue;
+    const cleaned = raw
+      .trim()
+      .toLowerCase()
+      .replace(/^https?:\/\//, "")
+      .replace(/\/.*$/, "")
+      .replace(/^\*\./, "")
+      .replace(/^\./, "");
+    if (cleaned) seen.add(cleaned);
+  }
+  return Array.from(seen);
+}
+
+function normalizeExtensionList(list: unknown): string[] {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set<string>();
+  for (const raw of list) {
+    if (typeof raw !== "string") continue;
+    const cleaned = raw.trim().toLowerCase().replace(/^\.+/, "");
+    if (cleaned && /^[a-z0-9]{1,12}$/.test(cleaned)) {
+      seen.add(cleaned);
+    }
+  }
+  return Array.from(seen);
+}
+
+async function getIgnoreRules(): Promise<{
+  ignoredDomains: string[];
+  ignoredExtensions: string[];
+}> {
+  const data = await chrome.storage.local.get([
+    STORAGE_IGNORED_DOMAINS_KEY,
+    STORAGE_IGNORED_EXTENSIONS_KEY,
+  ]);
+  return {
+    ignoredDomains: normalizeDomainList(data[STORAGE_IGNORED_DOMAINS_KEY]),
+    ignoredExtensions: normalizeExtensionList(data[STORAGE_IGNORED_EXTENSIONS_KEY]),
+  };
+}
+
+function shouldIgnoreDownload(
+  targetUrl: string,
+  filename: string | undefined,
+  referrer: string | undefined,
+  ignoredDomains: string[],
+  ignoredExtensions: string[],
+): boolean {
+  if (ignoredDomains.length > 0) {
+    const hosts: string[] = [];
+    for (const candidate of [targetUrl, referrer]) {
+      if (!candidate) continue;
+      try {
+        hosts.push(new URL(candidate).hostname.toLowerCase());
+      } catch {
+        // Ignore malformed URL.
+      }
+    }
+    for (const host of hosts) {
+      if (ignoredDomains.some((d) => host === d || host.endsWith(`.${d}`))) {
+        return true;
+      }
+    }
+  }
+
+  if (ignoredExtensions.length > 0) {
+    const candidates: string[] = [];
+    if (filename) candidates.push(filename);
+    try {
+      candidates.push(new URL(targetUrl).pathname);
+    } catch {
+      candidates.push(targetUrl);
+    }
+    for (const pathLike of candidates) {
+      const base = pathLike.split(/[\\/]/).pop() ?? "";
+      const dotIdx = base.lastIndexOf(".");
+      if (dotIdx > 0 && dotIdx < base.length - 1) {
+        const ext = base.slice(dotIdx + 1).toLowerCase();
+        if (ignoredExtensions.includes(ext)) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
 }
 
 function isKnownVideoSite(url: string): boolean {
@@ -285,6 +492,19 @@ async function handleCreatedDownload(item: chrome.downloads.DownloadItem): Promi
   }
 
   if (!(await isInterceptEnabled())) {
+    return;
+  }
+
+  const { ignoredDomains, ignoredExtensions } = await getIgnoreRules();
+  if (
+    shouldIgnoreDownload(
+      targetUrl,
+      item.filename,
+      item.referrer,
+      ignoredDomains,
+      ignoredExtensions,
+    )
+  ) {
     return;
   }
 
@@ -463,6 +683,7 @@ async function handlePopupMessage(
 
       const interceptEnabled = await isInterceptEnabled();
       const videoOverlayEnabled = await isVideoOverlayEnabled();
+      const { ignoredDomains, ignoredExtensions } = await getIgnoreRules();
       const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
       const activeTabId = activeTab?.id ?? null;
       const streams = activeTabId !== null ? await getTabStreams(activeTabId) : [];
@@ -488,6 +709,8 @@ async function handlePopupMessage(
       const state: PopupStateResponse = {
         interceptEnabled,
         videoOverlayEnabled,
+        ignoredDomains,
+        ignoredExtensions,
         desktopConnected,
         recoveryActive,
         desktopVersion,
@@ -508,6 +731,16 @@ async function handlePopupMessage(
     case "setVideoOverlayEnabled": {
       await chrome.storage.local.set({ [STORAGE_OVERLAY_KEY]: message.enabled });
       return { ok: true };
+    }
+
+    case "setIgnoreRules": {
+      const ignoredDomains = normalizeDomainList(message.ignoredDomains);
+      const ignoredExtensions = normalizeExtensionList(message.ignoredExtensions);
+      await chrome.storage.local.set({
+        [STORAGE_IGNORED_DOMAINS_KEY]: ignoredDomains,
+        [STORAGE_IGNORED_EXTENSIONS_KEY]: ignoredExtensions,
+      });
+      return { ok: true, ignoredDomains, ignoredExtensions };
     }
 
     case "contentHandoffVideo": {

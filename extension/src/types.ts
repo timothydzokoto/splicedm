@@ -70,6 +70,11 @@ export type PopupRequest =
   | { type: "setInterceptEnabled"; enabled: boolean }
   | { type: "setVideoOverlayEnabled"; enabled: boolean }
   | {
+      type: "setIgnoreRules";
+      ignoredDomains: string[];
+      ignoredExtensions: string[];
+    }
+  | {
       type: "contentHandoffVideo";
       pageUrl: string;
       pageTitle?: string;
@@ -88,6 +93,8 @@ export type PopupRequest =
 export interface PopupStateResponse {
   interceptEnabled: boolean;
   videoOverlayEnabled: boolean;
+  ignoredDomains: string[];
+  ignoredExtensions: string[];
   desktopConnected: boolean;
   recoveryActive: boolean;
   desktopVersion?: string;

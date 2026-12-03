@@ -41,6 +41,38 @@
       </section>
 
       <section class="card">
+        <details id="filters-details" class="filters-details">
+          <summary class="filters-summary">
+            <span>Skip Filters</span>
+            <span id="filters-count" class="filter-count-pill">Off</span>
+          </summary>
+          <div class="filters-body">
+            <label class="filter-field">
+              <span class="filter-label">Ignored Domains (comma-separated)</span>
+              <input
+                id="ignored-domains-input"
+                type="text"
+                class="filter-input"
+                placeholder="e.g. docs.google.com, bank.com"
+              />
+            </label>
+            <label class="filter-field">
+              <span class="filter-label">Ignored Extensions (comma-separated)</span>
+              <input
+                id="ignored-exts-input"
+                type="text"
+                class="filter-input"
+                placeholder="e.g. pdf, svg, txt, json"
+              />
+            </label>
+            <button id="save-filters-btn" class="btn-secondary" type="button">
+              Save Skip Filters
+            </button>
+          </div>
+        </details>
+      </section>
+
+      <section class="card">
         <button id="send-tab-btn" class="btn-primary" type="button">
           Send Current Page to SpliceDM
         </button>

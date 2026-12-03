@@ -27,7 +27,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::bridge::{BridgeServer, BridgeStatus, BrowserHandoffEvent};
-use crate::db::{DownloadRecord, PersistedStatus};
+use crate::db::{DownloadKind, DownloadRecord, PersistedStatus};
 use crate::downloader::{
     download_file, resume_download as engine_resume_download, CredentialRefresher, DownloadEvent,
     DownloadRequest, DownloadResult, DEFAULT_SEGMENT_COUNT,
@@ -39,6 +39,7 @@ use crate::media::{
     get_ytdlp_version as engine_get_ytdlp_version,
     inspect_media_formats as engine_inspect_media_formats,
     inspect_playlist as engine_inspect_playlist, is_playlist_url as media_is_playlist_url,
+    resume_media_download as engine_resume_media_download, update_media_resume_meta_url,
     update_ytdlp as engine_update_ytdlp, MediaDownloadEvent, MediaDownloadRequest,
     MediaDownloadResult, MediaInfo, PlaylistInfo, StreamKind,
 };
@@ -826,6 +827,80 @@ async fn download_media_stream(
 }
 
 #[tauri::command]
+async fn resume_media_download(
+    app: AppHandle,
+    state: State<'_, DownloadManagerState>,
+    download_id: String,
+    on_event: Channel<MediaDownloadEvent>,
+) -> Result<MediaDownloadResult, DownloadError> {
+    let mut control_rx = state.register_download(download_id.clone()).await?;
+
+    let (progress_tx, mut progress_rx) = mpsc::channel::<MediaDownloadEvent>(128);
+    let forwarder = tokio::spawn(async move {
+        while let Some(event) = progress_rx.recv().await {
+            if on_event.send(event).is_err() {
+                break;
+            }
+        }
+    });
+
+    let concurrency = state.concurrency();
+    let permit = match concurrency.try_acquire().await {
+        Some(p) => p,
+        None => {
+            let (queued_url, queued_title) = state
+                .db()
+                .get_download(download_id.clone())
+                .await
+                .ok()
+                .flatten()
+                .map(|r| (r.url, r.file_name))
+                .unwrap_or_else(|| (String::new(), "Media stream".to_owned()));
+            let _ = progress_tx
+                .send(MediaDownloadEvent::Queued {
+                    download_id: download_id.clone(),
+                    url: queued_url,
+                    title: queued_title,
+                })
+                .await;
+            match concurrency.acquire_or_stop(&download_id, &mut control_rx).await {
+                Ok(p) => p,
+                Err(err) => {
+                    if matches!(err, DownloadError::Cancelled) {
+                        let _ = progress_tx
+                            .send(MediaDownloadEvent::Cancelled {
+                                download_id: download_id.clone(),
+                            })
+                            .await;
+                    }
+                    drop(progress_tx);
+                    let _ = forwarder.await;
+                    state.unregister_download(&download_id).await;
+                    return Err(err);
+                }
+            }
+        }
+    };
+
+    let result = engine_resume_media_download(
+        &app,
+        state.db(),
+        download_id.clone(),
+        state.limiter().limit_bps(),
+        state.proxy_url(),
+        progress_tx,
+        control_rx,
+    )
+    .await;
+
+    drop(permit);
+    let _ = forwarder.await;
+    state.unregister_download(&download_id).await;
+
+    result
+}
+
+#[tauri::command]
 async fn list_downloads(
     state: State<'_, DownloadManagerState>,
 ) -> Result<Vec<DownloadRecord>, DownloadError> {
@@ -1021,6 +1096,119 @@ async fn cancel_download(
     state.cancel_download(&download_id).await
 }
 
+async fn cleanup_part_path(part_path: &str) {
+    let target = Path::new(part_path);
+    if target.is_dir() {
+        let _ = tokio::fs::remove_dir_all(target).await;
+    } else {
+        let _ = tokio::fs::remove_file(target).await;
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+enum PostQueueAction {
+    Quit,
+    Sleep,
+    Shutdown,
+}
+
+#[tauri::command]
+async fn update_download_url(
+    state: State<'_, DownloadManagerState>,
+    download_id: String,
+    new_url: String,
+) -> Result<String, DownloadError> {
+    if state.is_active(&download_id).await {
+        return Err(DownloadError::AlreadyActive(download_id));
+    }
+
+    let trimmed = new_url.trim().to_owned();
+    let parsed = url::Url::parse(&trimmed).map_err(|err| DownloadError::InvalidUrl {
+        url: trimmed.clone(),
+        reason: err.to_string(),
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(DownloadError::UnsupportedScheme {
+            scheme: parsed.scheme().to_owned(),
+        });
+    }
+
+    let record = state
+        .db()
+        .get_download(download_id.clone())
+        .await?
+        .ok_or_else(|| DownloadError::NotFound(download_id.clone()))?;
+
+    if record.kind == DownloadKind::Media {
+        update_media_resume_meta_url(Path::new(&record.part_path), &trimmed).await;
+    }
+
+    state
+        .db()
+        .update_download_url(download_id, trimmed.clone())
+        .await?;
+    Ok(trimmed)
+}
+
+#[tauri::command]
+fn execute_post_queue_action(app: AppHandle, action: PostQueueAction) -> Result<(), DownloadError> {
+    match action {
+        PostQueueAction::Quit => {
+            app.exit(0);
+            Ok(())
+        }
+        PostQueueAction::Sleep => {
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                std::process::Command::new("rundll32.exe")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .args(["powrprof.dll,SetSuspendState", "0,1,0"])
+                    .spawn()?;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                std::process::Command::new("pmset")
+                    .arg("sleepnow")
+                    .spawn()?;
+            }
+            #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+            {
+                std::process::Command::new("systemctl")
+                    .arg("suspend")
+                    .spawn()?;
+            }
+            Ok(())
+        }
+        PostQueueAction::Shutdown => {
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                std::process::Command::new("shutdown")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .args(["/s", "/t", "5"])
+                    .spawn()?;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                std::process::Command::new("osascript")
+                    .args(["-e", "tell app \"System Events\" to shut down"])
+                    .spawn()?;
+            }
+            #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+            {
+                std::process::Command::new("systemctl")
+                    .arg("poweroff")
+                    .spawn()?;
+            }
+            Ok(())
+        }
+    }
+}
+
 #[tauri::command]
 async fn delete_download(
     state: State<'_, DownloadManagerState>,
@@ -1032,7 +1220,7 @@ async fn delete_download(
 
     if let Some(record) = state.db().delete_download(download_id).await? {
         if record.status != PersistedStatus::Completed {
-            let _ = tokio::fs::remove_file(&record.part_path).await;
+            cleanup_part_path(&record.part_path).await;
         }
     }
 
@@ -1054,7 +1242,7 @@ async fn clear_finished_downloads(
         {
             if let Some(deleted) = state.db().delete_download(rec.id).await? {
                 if deleted.status != PersistedStatus::Completed {
-                    let _ = tokio::fs::remove_file(&deleted.part_path).await;
+                    cleanup_part_path(&deleted.part_path).await;
                 }
                 removed += 1;
             }
@@ -1305,11 +1493,14 @@ pub fn run() {
             inspect_playlist,
             inspect_media_formats,
             download_media_stream,
+            resume_media_download,
             list_downloads,
             start_download,
             resume_download,
             pause_download,
             cancel_download,
+            update_download_url,
+            execute_post_queue_action,
             delete_download,
             clear_finished_downloads
         ])

@@ -1,5 +1,12 @@
-import { Bell, Clock, Play, Trash2, X } from "lucide-react";
-import type { ScheduleConfig } from "../types/download";
+import { Bell, Clock, Play, Power, Trash2, X } from "lucide-react";
+import type { PostQueueAction, ScheduleConfig } from "../types/download";
+
+const POWER_ACTIONS: Array<{ value: PostQueueAction; label: string }> = [
+  { value: "none", label: "Do Nothing" },
+  { value: "quit", label: "Quit App" },
+  { value: "sleep", label: "Sleep" },
+  { value: "shutdown", label: "Shut Down" },
+];
 
 interface SchedulerModalProps {
   schedule: ScheduleConfig;
@@ -191,6 +198,33 @@ export function SchedulerModal({
                 ))}
               </div>
             )}
+          </div>
+
+          <div className="setting-group">
+            <div className="setting-label-row">
+              <span className="setting-label" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <Power size={13} />
+                When All Transfers Finish
+              </span>
+              <span className="setting-hint">15s cancelable countdown</span>
+            </div>
+            <div className="pill-selector">
+              {POWER_ACTIONS.map((opt) => {
+                const active = (schedule.postQueueAction ?? "none") === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    className={`pill-opt ${active ? "pill-opt-active" : ""}`}
+                    onClick={() =>
+                      onChangeSchedule({ ...schedule, postQueueAction: opt.value })
+                    }
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
           <div className="setting-group">

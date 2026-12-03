@@ -38,6 +38,7 @@ interface DownloadRowProps {
   onCancel: () => void;
   onOpenFile: (path: string) => void;
   onReveal: (path: string) => void;
+  onEditUrl: () => void;
   onDelete: () => void;
   onContextMenu: (e: MouseEvent<HTMLElement>) => void;
 }
@@ -52,6 +53,7 @@ export function DownloadRow({
   onCancel,
   onOpenFile,
   onReveal,
+  onEditUrl,
   onDelete,
   onContextMenu,
 }: DownloadRowProps) {
@@ -69,15 +71,13 @@ export function DownloadRow({
     item.status === "merging";
 
   const canPause =
-    item.kind === "http" &&
     (item.status === "downloading" || item.status === "recovering") &&
-    item.supportsRanges;
+    (item.kind === "media" || item.supportsRanges);
 
   const canResume =
-    item.kind === "http" &&
     (item.status === "paused" || item.status === "failed") &&
-    item.supportsRanges &&
-    item.segments.length > 0;
+    ((item.kind === "http" && item.supportsRanges && item.segments.length > 0) ||
+      (item.kind === "media" && item.supportsRanges));
 
   const progressPercent =
     item.status === "merging"
@@ -353,9 +353,22 @@ export function DownloadRow({
             )}
 
             <span className="inspector-key">Source</span>
-            <span className="inspector-val inspector-mono" title={item.url}>
-              {item.url}
-            </span>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+              <span className="inspector-val inspector-mono" title={item.url} style={{ flex: 1 }}>
+                {item.url}
+              </span>
+              {canResume && (
+                <button
+                  type="button"
+                  className="btn-subtle"
+                  onClick={onEditUrl}
+                  title="Replace an expired URL while keeping partial progress"
+                >
+                  <RefreshCw size={11} />
+                  Update Link
+                </button>
+              )}
+            </div>
           </div>
 
           {item.status === "completed" && item.outputPath && (

@@ -446,6 +446,32 @@ impl DownloadDb {
         .await
     }
 
+    /// Updates a paused or failed download's source URL while preserving its `.part` file
+    /// and byte-segment offsets so the user can resume from an updated mirror or fresh token.
+    pub async fn update_download_url(
+        &self,
+        download_id: String,
+        new_url: String,
+    ) -> Result<(), DownloadError> {
+        self.run_blocking(move |conn| {
+            let now = now_epoch_ms();
+            let updated = conn.execute(
+                "UPDATE downloads
+                 SET url = ?1,
+                     status = CASE WHEN status = 'failed' THEN 'paused' ELSE status END,
+                     error_message = NULL,
+                     updated_at = ?2
+                 WHERE id = ?3",
+                params![new_url, now, download_id],
+            )?;
+            if updated == 0 {
+                return Err(DownloadError::NotFound(download_id));
+            }
+            Ok(())
+        })
+        .await
+    }
+
     /// Updates a media download's resolved output metadata and completion status.
     pub async fn update_media_outcome(
         &self,
@@ -878,6 +904,67 @@ mod tests {
         assert_eq!(recovered.status, PersistedStatus::Paused);
         assert_eq!(recovered.bytes_downloaded, 256);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn updates_download_url_while_preserving_segment_progress(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let db = DownloadDb::open_in_memory()?;
+        let now = now_epoch_ms();
+        db.insert_download(DownloadRecord {
+            id: "refresh-1".to_owned(),
+            url: "https://cdn.example.com/archive.zip?sig=expired".to_owned(),
+            file_name: "archive.zip".to_owned(),
+            output_path: "/tmp/archive.zip".to_owned(),
+            part_path: "/tmp/archive.zip.part".to_owned(),
+            total_bytes: Some(2048),
+            bytes_downloaded: 1024,
+            supports_ranges: true,
+            segment_count: 2,
+            etag: None,
+            last_modified: None,
+            headers: RequestHeaders::default(),
+            tab_url: None,
+            category: FileCategory::Compressed,
+            kind: DownloadKind::Http,
+            status: PersistedStatus::Failed,
+            error_message: Some("HTTP 403".to_owned()),
+            created_at: now,
+            updated_at: now,
+            segments: vec![
+                SegmentRecord {
+                    segment_index: 0,
+                    start_byte: 0,
+                    end_byte: 1023,
+                    downloaded_bytes: 1024,
+                    completed: true,
+                },
+                SegmentRecord {
+                    segment_index: 1,
+                    start_byte: 1024,
+                    end_byte: 2047,
+                    downloaded_bytes: 0,
+                    completed: false,
+                },
+            ],
+        })
+        .await?;
+
+        let fresh_url = "https://cdn.example.com/archive.zip?sig=fresh";
+        db.update_download_url("refresh-1".to_owned(), fresh_url.to_owned())
+            .await?;
+
+        let updated = db
+            .get_download("refresh-1".to_owned())
+            .await?
+            .ok_or("updated record missing")?;
+        assert_eq!(updated.url, fresh_url);
+        assert_eq!(updated.status, PersistedStatus::Paused);
+        assert!(updated.error_message.is_none());
+        assert_eq!(updated.bytes_downloaded, 1024);
+        assert_eq!(updated.segments.len(), 2);
+        assert!(updated.segments[0].completed);
         Ok(())
     }
 }

@@ -4,6 +4,10 @@ const statusBadge = document.getElementById("status-badge") as HTMLSpanElement;
 const nativeErrorEl = document.getElementById("native-error") as HTMLDivElement;
 const interceptToggle = document.getElementById("intercept-toggle") as HTMLInputElement;
 const overlayToggle = document.getElementById("overlay-toggle") as HTMLInputElement;
+const filtersCountEl = document.getElementById("filters-count") as HTMLSpanElement;
+const ignoredDomainsInput = document.getElementById("ignored-domains-input") as HTMLInputElement;
+const ignoredExtsInput = document.getElementById("ignored-exts-input") as HTMLInputElement;
+const saveFiltersBtn = document.getElementById("save-filters-btn") as HTMLButtonElement;
 const sendTabBtn = document.getElementById("send-tab-btn") as HTMLButtonElement;
 const clearStreamsBtn = document.getElementById("clear-streams-btn") as HTMLButtonElement;
 const streamsList = document.getElementById("streams-list") as HTMLDivElement;
@@ -87,12 +91,26 @@ function renderStreams(streams: SniffedStream[]): void {
   }
 }
 
+function updateFilterBadge(domains: string[], exts: string[]): void {
+  const total = domains.length + exts.length;
+  if (total > 0) {
+    filtersCountEl.textContent = `${total} active`;
+    filtersCountEl.classList.add("active");
+  } else {
+    filtersCountEl.textContent = "Off";
+    filtersCountEl.classList.remove("active");
+  }
+}
+
 async function refresh(): Promise<void> {
   const state = await sendToBackground<PopupStateResponse>({ type: "getPopupState" });
   currentState = state;
 
   interceptToggle.checked = state.interceptEnabled;
   overlayToggle.checked = state.videoOverlayEnabled;
+  ignoredDomainsInput.value = (state.ignoredDomains ?? []).join(", ");
+  ignoredExtsInput.value = (state.ignoredExtensions ?? []).join(", ");
+  updateFilterBadge(state.ignoredDomains ?? [], state.ignoredExtensions ?? []);
 
   if (state.desktopConnected) {
     statusBadge.textContent = state.recoveryActive
@@ -140,6 +158,34 @@ overlayToggle.addEventListener("change", async () => {
       ? "Floating video download button enabled."
       : "Floating video download button hidden.",
   );
+});
+
+saveFiltersBtn.addEventListener("click", async () => {
+  const ignoredDomains = ignoredDomainsInput.value
+    .split(/[,\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const ignoredExtensions = ignoredExtsInput.value
+    .split(/[,\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const resp = await sendToBackground<{
+    ok?: boolean;
+    ignoredDomains?: string[];
+    ignoredExtensions?: string[];
+  }>({
+    type: "setIgnoreRules",
+    ignoredDomains,
+    ignoredExtensions,
+  });
+
+  const savedDomains = resp.ignoredDomains ?? ignoredDomains;
+  const savedExts = resp.ignoredExtensions ?? ignoredExtensions;
+  ignoredDomainsInput.value = savedDomains.join(", ");
+  ignoredExtsInput.value = savedExts.join(", ");
+  updateFilterBadge(savedDomains, savedExts);
+  showFeedback("Skip filters saved.");
 });
 
 sendTabBtn.addEventListener("click", async () => {

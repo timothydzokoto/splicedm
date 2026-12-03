@@ -273,9 +273,8 @@ export function MiniWindow() {
         ? formatEta(item.bytesDownloaded, item.totalBytes, item.speedBps)
         : null;
     const canPause =
-      item.kind === "http" &&
-      item.supportsRanges &&
-      (item.status === "downloading" || item.status === "recovering");
+      (item.status === "downloading" || item.status === "recovering") &&
+      (item.kind === "media" || item.supportsRanges);
 
     let leftMeta = "";
     if (item.status === "queued") {

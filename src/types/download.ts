@@ -119,12 +119,15 @@ export interface PlaylistInfo {
 
 export type PlaylistQualityPreset = "best" | "1080p" | "720p" | "audio";
 
+export type PostQueueAction = "none" | "quit" | "sleep" | "shutdown";
+
 export interface ScheduleConfig {
   enabled: boolean;
   startTime: string; // "HH:MM"
   stopEnabled: boolean;
   stopTime: string; // "HH:MM"
   deferredUrls: string[];
+  postQueueAction?: PostQueueAction;
 }
 
 export type DownloadEvent =
@@ -229,6 +232,14 @@ export type MediaDownloadEvent =
         bytesDownloaded: number;
         totalBytes: number | null;
         speedBytesPerSec: number;
+      };
+    }
+  | {
+      event: "paused";
+      data: {
+        downloadId: string;
+        bytesDownloaded: number;
+        totalBytes: number | null;
       };
     }
   | {

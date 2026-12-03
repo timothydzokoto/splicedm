@@ -21,6 +21,28 @@ use crate::protocol::RequestHeaders;
 use crate::state::ControlSignal;
 
 const PROGRESS_MARKER: &str = "SPLICEDM_PROGRESS|";
+const MEDIA_META_FILENAME: &str = "splicedm_media_meta.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct MediaResumeMeta {
+    url: String,
+    output_dir: String,
+    format_id: String,
+    audio_format_id: Option<String>,
+    needs_audio_merge: bool,
+    title: Option<String>,
+    preferred_ext: Option<String>,
+    is_audio_only: bool,
+    organize_by_category: bool,
+    embed_subtitles: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct MediaProgressSnapshot {
+    bytes_downloaded: u64,
+    total_bytes: Option<u64>,
+}
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -306,6 +328,12 @@ pub enum MediaDownloadEvent {
         bytes_downloaded: u64,
         total_bytes: Option<u64>,
         speed_bytes_per_sec: f64,
+    },
+    #[serde(rename_all = "camelCase")]
+    Paused {
+        download_id: String,
+        bytes_downloaded: u64,
+        total_bytes: Option<u64>,
     },
     #[serde(rename_all = "camelCase")]
     Merging {
@@ -649,15 +677,84 @@ async fn run_ytdlp_inspect(
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+async fn save_media_resume_meta(temp_dir: &Path, request: &MediaDownloadRequest) {
+    let meta = MediaResumeMeta {
+        url: request.url.trim().to_owned(),
+        output_dir: request.output_dir.to_string_lossy().into_owned(),
+        format_id: request.format_id.clone(),
+        audio_format_id: request.audio_format_id.clone(),
+        needs_audio_merge: request.needs_audio_merge,
+        title: request.title.clone(),
+        preferred_ext: request.preferred_ext.clone(),
+        is_audio_only: request.is_audio_only,
+        organize_by_category: request.organize_by_category,
+        embed_subtitles: request.embed_subtitles,
+    };
+    if let Ok(json) = serde_json::to_string_pretty(&meta) {
+        let _ = fs::write(temp_dir.join(MEDIA_META_FILENAME), json).await;
+    }
+}
+
+async fn load_media_resume_meta(
+    download_id: &str,
+    temp_dir: &Path,
+) -> Result<MediaResumeMeta, DownloadError> {
+    let raw = fs::read_to_string(temp_dir.join(MEDIA_META_FILENAME))
+        .await
+        .map_err(|_| DownloadError::NotResumable {
+            id: download_id.to_owned(),
+            reason: "Media staging metadata is missing — cannot resume this stream.".to_owned(),
+        })?;
+    serde_json::from_str::<MediaResumeMeta>(&raw).map_err(|err| DownloadError::NotResumable {
+        id: download_id.to_owned(),
+        reason: format!("Invalid media resume metadata: {err}"),
+    })
+}
+
+/// Updates the saved stream URL inside a paused/failed media download's staging metadata.
+pub async fn update_media_resume_meta_url(temp_dir: &Path, new_url: &str) {
+    let meta_path = temp_dir.join(MEDIA_META_FILENAME);
+    let Ok(raw) = fs::read_to_string(&meta_path).await else {
+        return;
+    };
+    let Ok(mut meta) = serde_json::from_str::<MediaResumeMeta>(&raw) else {
+        return;
+    };
+    meta.url = new_url.trim().to_owned();
+    if let Ok(json) = serde_json::to_string_pretty(&meta) {
+        let _ = fs::write(&meta_path, json).await;
+    }
+}
+
+async fn measure_staged_bytes(temp_dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(mut entries) = fs::read_dir(temp_dir).await else {
+        return 0;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name();
+        if name.to_string_lossy() == MEDIA_META_FILENAME {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata().await {
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
 /// Downloads a streaming URL using the bundled `yt-dlp` sidecar and merges separate
 /// video/audio streams (or remuxes raw `.ts` HLS output) using the bundled `ffmpeg` sidecar.
-/// Persists the download lifecycle into SQLite so media history survives app restarts.
+/// Persists the download lifecycle into SQLite so media history and paused `.part` streams
+/// survive app restarts.
 pub async fn download_media_stream(
     app: &AppHandle,
     db: &DownloadDb,
     request: MediaDownloadRequest,
     progress_tx: mpsc::Sender<MediaDownloadEvent>,
-    mut control_rx: watch::Receiver<ControlSignal>,
+    control_rx: watch::Receiver<ControlSignal>,
 ) -> Result<MediaDownloadResult, DownloadError> {
     let trimmed_url = request.url.trim().to_owned();
     let parsed = Url::parse(&trimmed_url).map_err(|err| DownloadError::InvalidUrl {
@@ -670,36 +767,12 @@ pub async fn download_media_stream(
         });
     }
 
-    if is_cancelled(&control_rx) {
-        let _ = progress_tx
-            .send(MediaDownloadEvent::Cancelled {
-                download_id: request.download_id.clone(),
-            })
-            .await;
-        return Err(DownloadError::Cancelled);
-    }
-
-    let started_at = Instant::now();
     let display_title = request
         .title
         .clone()
         .filter(|t| !t.trim().is_empty())
         .unwrap_or_else(|| "media_stream".to_owned());
-    let base_stem = sanitize_filename(&display_title);
-
-    let category = if request.is_audio_only {
-        FileCategory::Audio
-    } else if let Some(ref ext) = request.preferred_ext {
-        let inferred = classify_file(&format!("stream.{ext}"), None);
-        if matches!(inferred, FileCategory::Audio | FileCategory::Video) {
-            inferred
-        } else {
-            FileCategory::Video
-        }
-    } else {
-        FileCategory::Video
-    };
-
+    let category = infer_media_category(&request);
     let target_dir = resolve_target_dir(&request.output_dir, category, request.organize_by_category);
     fs::create_dir_all(&target_dir).await?;
 
@@ -711,6 +784,7 @@ pub async fn download_media_stream(
         .collect();
     let temp_dir = target_dir.join(format!(".splicedm-tmp-{short_id}"));
     fs::create_dir_all(&temp_dir).await?;
+    save_media_resume_meta(&temp_dir, &request).await;
 
     let now = now_epoch_ms();
     let initial_record = DownloadRecord {
@@ -721,7 +795,7 @@ pub async fn download_media_stream(
         part_path: temp_dir.to_string_lossy().into_owned(),
         total_bytes: None,
         bytes_downloaded: 0,
-        supports_ranges: false,
+        supports_ranges: true,
         segment_count: 1,
         etag: None,
         last_modified: None,
@@ -736,6 +810,192 @@ pub async fn download_media_stream(
         segments: Vec::new(),
     };
     let _ = db.insert_download(initial_record).await;
+
+    run_media_lifecycle(
+        app,
+        db,
+        request,
+        trimmed_url,
+        display_title,
+        category,
+        target_dir,
+        temp_dir,
+        MediaProgressSnapshot::default(),
+        progress_tx,
+        control_rx,
+    )
+    .await
+}
+
+/// Resumes a paused or interrupted `yt-dlp` media stream using its preserved `.part`
+/// staging directory and `yt-dlp --continue`.
+pub async fn resume_media_download(
+    app: &AppHandle,
+    db: &DownloadDb,
+    download_id: String,
+    limit_bps: u64,
+    proxy_url: Option<String>,
+    progress_tx: mpsc::Sender<MediaDownloadEvent>,
+    control_rx: watch::Receiver<ControlSignal>,
+) -> Result<MediaDownloadResult, DownloadError> {
+    let record = db
+        .get_download(download_id.clone())
+        .await?
+        .ok_or_else(|| DownloadError::NotFound(download_id.clone()))?;
+
+    if record.kind != DownloadKind::Media {
+        return Err(DownloadError::NotResumable {
+            id: download_id,
+            reason: "Download is not a media stream".to_owned(),
+        });
+    }
+
+    let temp_dir = PathBuf::from(&record.part_path);
+    if !fs::try_exists(&temp_dir).await.unwrap_or(false) {
+        return Err(DownloadError::NotResumable {
+            id: download_id,
+            reason: "Media partial folder no longer exists on disk".to_owned(),
+        });
+    }
+
+    let meta = load_media_resume_meta(&download_id, &temp_dir).await?;
+    let trimmed_url = meta.url.trim().to_owned();
+    let request = MediaDownloadRequest {
+        download_id: download_id.clone(),
+        url: trimmed_url.clone(),
+        output_dir: PathBuf::from(&meta.output_dir),
+        format_id: meta.format_id,
+        audio_format_id: meta.audio_format_id,
+        needs_audio_merge: meta.needs_audio_merge,
+        title: meta.title.or_else(|| Some(record.file_name.clone())),
+        preferred_ext: meta.preferred_ext,
+        headers: record.headers,
+        is_audio_only: meta.is_audio_only,
+        organize_by_category: meta.organize_by_category,
+        embed_subtitles: meta.embed_subtitles,
+        limit_bps,
+        proxy_url,
+    };
+
+    let display_title = request
+        .title
+        .clone()
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| record.file_name.clone());
+    let category = record.category;
+    let target_dir = resolve_target_dir(&request.output_dir, category, request.organize_by_category);
+    fs::create_dir_all(&target_dir).await?;
+
+    let _ = db
+        .update_media_outcome(
+            download_id.clone(),
+            None,
+            None,
+            None,
+            None,
+            PersistedStatus::Downloading,
+            None,
+        )
+        .await;
+
+    let initial_progress = MediaProgressSnapshot {
+        bytes_downloaded: record.bytes_downloaded,
+        total_bytes: record.total_bytes,
+    };
+
+    run_media_lifecycle(
+        app,
+        db,
+        request,
+        trimmed_url,
+        display_title,
+        category,
+        target_dir,
+        temp_dir,
+        initial_progress,
+        progress_tx,
+        control_rx,
+    )
+    .await
+}
+
+fn infer_media_category(request: &MediaDownloadRequest) -> FileCategory {
+    if request.is_audio_only {
+        FileCategory::Audio
+    } else if let Some(ref ext) = request.preferred_ext {
+        let inferred = classify_file(&format!("stream.{ext}"), None);
+        if matches!(inferred, FileCategory::Audio | FileCategory::Video) {
+            inferred
+        } else {
+            FileCategory::Video
+        }
+    } else {
+        FileCategory::Video
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_media_lifecycle(
+    app: &AppHandle,
+    db: &DownloadDb,
+    request: MediaDownloadRequest,
+    trimmed_url: String,
+    display_title: String,
+    category: FileCategory,
+    target_dir: PathBuf,
+    temp_dir: PathBuf,
+    mut progress_snap: MediaProgressSnapshot,
+    progress_tx: mpsc::Sender<MediaDownloadEvent>,
+    mut control_rx: watch::Receiver<ControlSignal>,
+) -> Result<MediaDownloadResult, DownloadError> {
+    if is_cancelled(&control_rx) {
+        let _ = fs::remove_dir_all(&temp_dir).await;
+        let _ = db
+            .update_media_outcome(
+                request.download_id.clone(),
+                None,
+                None,
+                None,
+                None,
+                PersistedStatus::Cancelled,
+                None,
+            )
+            .await;
+        let _ = progress_tx
+            .send(MediaDownloadEvent::Cancelled {
+                download_id: request.download_id.clone(),
+            })
+            .await;
+        return Err(DownloadError::Cancelled);
+    }
+
+    if *control_rx.borrow() == ControlSignal::Pause {
+        let bytes = progress_snap
+            .bytes_downloaded
+            .max(measure_staged_bytes(&temp_dir).await);
+        let _ = db
+            .update_media_outcome(
+                request.download_id.clone(),
+                None,
+                None,
+                progress_snap.total_bytes,
+                Some(bytes),
+                PersistedStatus::Paused,
+                None,
+            )
+            .await;
+        let _ = progress_tx
+            .send(MediaDownloadEvent::Paused {
+                download_id: request.download_id.clone(),
+                bytes_downloaded: bytes,
+                total_bytes: progress_snap.total_bytes,
+            })
+            .await;
+        return Err(DownloadError::Paused);
+    }
+
+    let started_at = Instant::now();
+    let base_stem = sanitize_filename(&display_title);
 
     let _ = progress_tx
         .send(MediaDownloadEvent::Started {
@@ -755,16 +1015,15 @@ pub async fn download_media_stream(
         &base_stem,
         &target_dir,
         &temp_dir,
+        &mut progress_snap,
         &progress_tx,
         &mut control_rx,
     )
     .await;
 
-    // Always clean up temporary staging files regardless of outcome.
-    let _ = fs::remove_dir_all(&temp_dir).await;
-
     match outcome {
         Ok((final_path, merged_with_ffmpeg)) => {
+            let _ = fs::remove_dir_all(&temp_dir).await;
             let bytes_downloaded = fs::metadata(&final_path)
                 .await
                 .map(|m| m.len())
@@ -810,7 +1069,33 @@ pub async fn download_media_stream(
                 merged_with_ffmpeg,
             })
         }
+        Err(DownloadError::Paused) => {
+            // Preserve `temp_dir` so `yt-dlp --continue` can resume from partial `.part` bytes.
+            let bytes = progress_snap
+                .bytes_downloaded
+                .max(measure_staged_bytes(&temp_dir).await);
+            let _ = db
+                .update_media_outcome(
+                    request.download_id.clone(),
+                    None,
+                    None,
+                    progress_snap.total_bytes,
+                    Some(bytes),
+                    PersistedStatus::Paused,
+                    None,
+                )
+                .await;
+            let _ = progress_tx
+                .send(MediaDownloadEvent::Paused {
+                    download_id: request.download_id,
+                    bytes_downloaded: bytes,
+                    total_bytes: progress_snap.total_bytes,
+                })
+                .await;
+            Err(DownloadError::Paused)
+        }
         Err(DownloadError::Cancelled) => {
+            let _ = fs::remove_dir_all(&temp_dir).await;
             let _ = db
                 .update_media_outcome(
                     request.download_id.clone(),
@@ -830,13 +1115,17 @@ pub async fn download_media_stream(
             Err(DownloadError::Cancelled)
         }
         Err(err) => {
+            // Keep `temp_dir` on transient network failure so users can resume without losing progress.
+            let bytes = progress_snap
+                .bytes_downloaded
+                .max(measure_staged_bytes(&temp_dir).await);
             let _ = db
                 .update_media_outcome(
                     request.download_id.clone(),
                     None,
                     None,
-                    None,
-                    None,
+                    progress_snap.total_bytes,
+                    Some(bytes),
                     PersistedStatus::Failed,
                     Some(err.to_string()),
                 )
@@ -966,6 +1255,7 @@ async fn execute_sidecar_pipeline(
     base_stem: &str,
     target_dir: &Path,
     temp_dir: &Path,
+    progress_snap: &mut MediaProgressSnapshot,
     progress_tx: &mpsc::Sender<MediaDownloadEvent>,
     control_rx: &mut watch::Receiver<ControlSignal>,
 ) -> Result<(PathBuf, bool), DownloadError> {
@@ -973,63 +1263,67 @@ async fn execute_sidecar_pipeline(
     let proxy = request.proxy_url.as_deref();
 
     if request.needs_audio_merge {
-        let video_template = temp_dir.join("video.%(ext)s");
-        let video_res = run_ytdlp_download(
-            app,
-            url,
-            Some(&request.format_id),
-            &video_template,
-            &request.headers,
-            &request.download_id,
-            "video",
-            request.limit_bps,
-            want_subs,
-            proxy,
-            progress_tx,
-            control_rx,
-        )
-        .await;
+        if find_staged_file(temp_dir, "video.").await.is_err() {
+            let video_template = temp_dir.join("video.%(ext)s");
+            let video_res = run_ytdlp_download(
+                app,
+                url,
+                Some(&request.format_id),
+                &video_template,
+                &request.headers,
+                &request.download_id,
+                "video",
+                request.limit_bps,
+                want_subs,
+                proxy,
+                progress_snap,
+                progress_tx,
+                control_rx,
+            )
+            .await;
 
-        if let Err(err) = video_res {
-            if is_format_unavailable_error(&err) {
-                // Format IDs on generic HTML5/HLS players can rotate between inspect and download;
-                // retry letting yt-dlp choose the best available muxed/combined stream automatically.
-                let fallback_template = temp_dir.join("media.%(ext)s");
-                run_ytdlp_download(
-                    app,
-                    url,
-                    None,
-                    &fallback_template,
-                    &request.headers,
-                    &request.download_id,
-                    "stream",
-                    request.limit_bps,
-                    want_subs,
-                    proxy,
-                    progress_tx,
-                    control_rx,
-                )
-                .await?;
-                let downloaded_file = find_staged_file(temp_dir, "media.").await?;
-                let subtitle_file = if want_subs {
-                    find_staged_subtitle(temp_dir).await
-                } else {
-                    None
-                };
-                return finalize_single_media_file(
-                    app,
-                    request,
-                    &downloaded_file,
-                    subtitle_file.as_deref(),
-                    base_stem,
-                    target_dir,
-                    temp_dir,
-                    progress_tx,
-                    control_rx,
-                )
-                .await;
+            if let Err(err) = video_res {
+                if is_format_unavailable_error(&err) {
+                    // Format IDs on generic HTML5/HLS players can rotate between inspect and download;
+                    // retry letting yt-dlp choose the best available muxed/combined stream automatically.
+                    let fallback_template = temp_dir.join("media.%(ext)s");
+                    run_ytdlp_download(
+                        app,
+                        url,
+                        None,
+                        &fallback_template,
+                        &request.headers,
+                        &request.download_id,
+                        "stream",
+                        request.limit_bps,
+                        want_subs,
+                        proxy,
+                        progress_snap,
+                        progress_tx,
+                        control_rx,
+                    )
+                    .await?;
+                    let downloaded_file = find_staged_file(temp_dir, "media.").await?;
+                    let subtitle_file = if want_subs {
+                        find_staged_subtitle(temp_dir).await
+                    } else {
+                        None
+                    };
+                    return finalize_single_media_file(
+                        app,
+                        request,
+                        &downloaded_file,
+                        subtitle_file.as_deref(),
+                        base_stem,
+                        target_dir,
+                        temp_dir,
+                        progress_tx,
+                        control_rx,
+                    )
+                    .await;
+                }
+                return Err(err);
             }
-            return Err(err);
         }
 
         let video_file = find_staged_file(temp_dir, "video.").await?;
@@ -1048,41 +1342,44 @@ async fn execute_sidecar_pipeline(
             _ => "bestaudio".to_owned(),
         };
 
-        let audio_template = temp_dir.join("audio.%(ext)s");
-        let audio_res = run_ytdlp_download(
-            app,
-            url,
-            Some(&audio_selector),
-            &audio_template,
-            &request.headers,
-            &request.download_id,
-            "audio",
-            request.limit_bps,
-            false,
-            proxy,
-            progress_tx,
-            control_rx,
-        )
-        .await;
+        if find_staged_file(temp_dir, "audio.").await.is_err() {
+            let audio_template = temp_dir.join("audio.%(ext)s");
+            let audio_res = run_ytdlp_download(
+                app,
+                url,
+                Some(&audio_selector),
+                &audio_template,
+                &request.headers,
+                &request.download_id,
+                "audio",
+                request.limit_bps,
+                false,
+                proxy,
+                progress_snap,
+                progress_tx,
+                control_rx,
+            )
+            .await;
 
-        if let Err(err) = audio_res {
-            if is_format_unavailable_error(&err) {
-                // No separate audio-only stream exists (common for HTML5/HLS streams where audio
-                // is already muxed into the video track). Save the downloaded stream directly.
-                return finalize_single_media_file(
-                    app,
-                    request,
-                    &video_file,
-                    subtitle_file.as_deref(),
-                    base_stem,
-                    target_dir,
-                    temp_dir,
-                    progress_tx,
-                    control_rx,
-                )
-                .await;
+            if let Err(err) = audio_res {
+                if is_format_unavailable_error(&err) {
+                    // No separate audio-only stream exists (common for HTML5/HLS streams where audio
+                    // is already muxed into the video track). Save the downloaded stream directly.
+                    return finalize_single_media_file(
+                        app,
+                        request,
+                        &video_file,
+                        subtitle_file.as_deref(),
+                        base_stem,
+                        target_dir,
+                        temp_dir,
+                        progress_tx,
+                        control_rx,
+                    )
+                    .await;
+                }
+                return Err(err);
             }
-            return Err(err);
         }
 
         let audio_file = find_staged_file(temp_dir, "audio.").await?;
@@ -1120,49 +1417,53 @@ async fn execute_sidecar_pipeline(
         fs::rename(&staged_merged, &final_path).await?;
         Ok((final_path, true))
     } else {
-        let single_template = temp_dir.join("media.%(ext)s");
-        let trimmed_fmt = request.format_id.trim();
-        let selector = if trimmed_fmt.is_empty() || trimmed_fmt.eq_ignore_ascii_case("best") {
-            None
-        } else {
-            Some(trimmed_fmt)
-        };
-
-        let dl_res = run_ytdlp_download(
-            app,
-            url,
-            selector,
-            &single_template,
-            &request.headers,
-            &request.download_id,
-            "stream",
-            request.limit_bps,
-            want_subs,
-            proxy,
-            progress_tx,
-            control_rx,
-        )
-        .await;
-
-        if let Err(err) = dl_res {
-            if selector.is_some() && is_format_unavailable_error(&err) {
-                run_ytdlp_download(
-                    app,
-                    url,
-                    None,
-                    &single_template,
-                    &request.headers,
-                    &request.download_id,
-                    "stream",
-                    request.limit_bps,
-                    want_subs,
-                    proxy,
-                    progress_tx,
-                    control_rx,
-                )
-                .await?;
+        if find_staged_file(temp_dir, "media.").await.is_err() {
+            let single_template = temp_dir.join("media.%(ext)s");
+            let trimmed_fmt = request.format_id.trim();
+            let selector = if trimmed_fmt.is_empty() || trimmed_fmt.eq_ignore_ascii_case("best") {
+                None
             } else {
-                return Err(err);
+                Some(trimmed_fmt)
+            };
+
+            let dl_res = run_ytdlp_download(
+                app,
+                url,
+                selector,
+                &single_template,
+                &request.headers,
+                &request.download_id,
+                "stream",
+                request.limit_bps,
+                want_subs,
+                proxy,
+                progress_snap,
+                progress_tx,
+                control_rx,
+            )
+            .await;
+
+            if let Err(err) = dl_res {
+                if selector.is_some() && is_format_unavailable_error(&err) {
+                    run_ytdlp_download(
+                        app,
+                        url,
+                        None,
+                        &single_template,
+                        &request.headers,
+                        &request.download_id,
+                        "stream",
+                        request.limit_bps,
+                        want_subs,
+                        proxy,
+                        progress_snap,
+                        progress_tx,
+                        control_rx,
+                    )
+                    .await?;
+                } else {
+                    return Err(err);
+                }
             }
         }
 
@@ -1203,7 +1504,7 @@ fn build_ytdlp_download_args(
         "--no-playlist".to_owned(),
         "--no-warnings".to_owned(),
         "--newline".to_owned(),
-        "--no-part".to_owned(),
+        "--continue".to_owned(),
         "--progress-template".to_owned(),
         progress_template,
     ];
@@ -1250,6 +1551,7 @@ async fn run_ytdlp_download(
     limit_bps: u64,
     download_subs: bool,
     proxy_url: Option<&str>,
+    progress_snap: &mut MediaProgressSnapshot,
     progress_tx: &mpsc::Sender<MediaDownloadEvent>,
     control_rx: &mut watch::Receiver<ControlSignal>,
 ) -> Result<(), DownloadError> {
@@ -1299,14 +1601,22 @@ async fn run_ytdlp_download(
     while !stdout_done || !stderr_done {
         tokio::select! {
             biased;
-            true = wait_cancelled(control_rx) => {
+            sig = wait_stop_signal(control_rx) => {
                 let _ = child.kill().await;
-                return Err(DownloadError::Cancelled);
+                let _ = child.wait().await;
+                return Err(match sig {
+                    ControlSignal::Pause => DownloadError::Paused,
+                    _ => DownloadError::Cancelled,
+                });
             }
             line = stdout_lines.next_line(), if !stdout_done => {
                 match line {
                     Ok(Some(text)) => {
                         if let Some(prog) = parse_ytdlp_progress_line(&text) {
+                            progress_snap.bytes_downloaded = prog.bytes_downloaded;
+                            if prog.total_bytes.is_some() {
+                                progress_snap.total_bytes = prog.total_bytes;
+                            }
                             let _ = progress_tx
                                 .send(MediaDownloadEvent::Progress {
                                     download_id: download_id.to_owned(),
@@ -1344,9 +1654,13 @@ async fn run_ytdlp_download(
 
     let status = tokio::select! {
         biased;
-        true = wait_cancelled(control_rx) => {
+        sig = wait_stop_signal(control_rx) => {
             let _ = child.kill().await;
-            return Err(DownloadError::Cancelled);
+            let _ = child.wait().await;
+            return Err(match sig {
+                ControlSignal::Pause => DownloadError::Paused,
+                _ => DownloadError::Cancelled,
+            });
         }
         res = child.wait() => res.map_err(|err| DownloadError::Sidecar {
             binary: "yt-dlp",
@@ -2066,6 +2380,16 @@ async fn wait_cancelled(control_rx: &mut watch::Receiver<ControlSignal>) -> bool
         .is_ok()
 }
 
+async fn wait_stop_signal(control_rx: &mut watch::Receiver<ControlSignal>) -> ControlSignal {
+    match control_rx
+        .wait_for(|&sig| matches!(sig, ControlSignal::Pause | ControlSignal::Cancel))
+        .await
+    {
+        Ok(sig) => *sig,
+        Err(_) => ControlSignal::Cancel,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2242,6 +2566,8 @@ mod tests {
             true,
             Some("socks5://127.0.0.1:1080"),
         );
+        assert!(args.contains(&"--continue".to_owned()));
+        assert!(!args.contains(&"--no-part".to_owned()));
         assert!(args.windows(2).any(|w| w == ["-f", "137"]));
         assert!(args.windows(2).any(|w| w == ["--limit-rate", "5242880"]));
         assert!(args
@@ -2366,6 +2692,42 @@ mod tests {
             "https://www.youtube.com/watch?v=vidB"
         );
         assert_eq!(info.entries[1].index, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn persists_and_loads_media_resume_metadata_and_measures_staged_bytes(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let req = MediaDownloadRequest {
+            download_id: "media-resume-1".to_owned(),
+            url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_owned(),
+            output_dir: dir.path().to_path_buf(),
+            format_id: "137".to_owned(),
+            audio_format_id: Some("140".to_owned()),
+            needs_audio_merge: true,
+            title: Some("Sample 4K Clip".to_owned()),
+            preferred_ext: Some("mp4".to_owned()),
+            headers: RequestHeaders::default(),
+            is_audio_only: false,
+            organize_by_category: true,
+            embed_subtitles: true,
+            limit_bps: 0,
+            proxy_url: None,
+        };
+
+        save_media_resume_meta(dir.path(), &req).await;
+        let loaded = load_media_resume_meta("media-resume-1", dir.path()).await?;
+        assert_eq!(loaded.url, req.url);
+        assert_eq!(loaded.format_id, "137");
+        assert_eq!(loaded.audio_format_id.as_deref(), Some("140"));
+        assert!(loaded.needs_audio_merge);
+        assert!(loaded.embed_subtitles);
+
+        // Staged byte measurement ignores the metadata JSON and sums partial media chunks.
+        fs::write(dir.path().join("video.mp4.part"), vec![0u8; 4096]).await?;
+        fs::write(dir.path().join("audio.m4a.part"), vec![0u8; 1024]).await?;
+        assert_eq!(measure_staged_bytes(dir.path()).await, 5120);
         Ok(())
     }
 }

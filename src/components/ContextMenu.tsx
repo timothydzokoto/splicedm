@@ -8,6 +8,7 @@ import {
   Link2,
   Pause,
   Play,
+  RefreshCw,
   Trash2,
   X,
   Zap,
@@ -29,6 +30,7 @@ interface ContextMenuProps {
   onToggleExpand: () => void;
   onCopyUrl: (url: string) => void;
   onCopyPath: (path: string) => void;
+  onEditUrl: () => void;
   onDelete: () => void;
 }
 
@@ -47,6 +49,7 @@ export function ContextMenu({
   onToggleExpand,
   onCopyUrl,
   onCopyPath,
+  onEditUrl,
   onDelete,
 }: ContextMenuProps) {
   const menuRef = useRef<HTMLDivElement | null>(null);
@@ -87,15 +90,13 @@ export function ContextMenu({
     item.status === "merging";
 
   const canPause =
-    item.kind === "http" &&
     (item.status === "downloading" || item.status === "recovering") &&
-    item.supportsRanges;
+    (item.kind === "media" || item.supportsRanges);
 
   const canResume =
-    item.kind === "http" &&
     (item.status === "paused" || item.status === "failed") &&
-    item.supportsRanges &&
-    item.segments.length > 0;
+    ((item.kind === "http" && item.supportsRanges && item.segments.length > 0) ||
+      (item.kind === "media" && item.supportsRanges));
 
   return (
     <div
@@ -162,17 +163,30 @@ export function ContextMenu({
       )}
 
       {canResume && (
-        <button
-          type="button"
-          className="ctx-item"
-          onClick={() => {
-            onResume();
-            onClose();
-          }}
-        >
-          <Play size={13} />
-          <span>Resume Transfer</span>
-        </button>
+        <>
+          <button
+            type="button"
+            className="ctx-item"
+            onClick={() => {
+              onResume();
+              onClose();
+            }}
+          >
+            <Play size={13} />
+            <span>Resume Transfer</span>
+          </button>
+          <button
+            type="button"
+            className="ctx-item"
+            onClick={() => {
+              onEditUrl();
+              onClose();
+            }}
+          >
+            <RefreshCw size={13} />
+            <span>Update Download Link...</span>
+          </button>
+        </>
       )}
 
       <button

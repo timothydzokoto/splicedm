@@ -15,6 +15,7 @@ import {
   ClipboardCheck,
   FolderCheck,
   Globe,
+  Power,
   Search,
   Sparkles,
   Trash2,
@@ -31,6 +32,7 @@ import { SchedulerModal } from "./components/SchedulerModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar, type NavFilter } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
+import { UpdateUrlModal } from "./components/UpdateUrlModal";
 import type {
   BridgeStatus,
   BrowserHandoffEvent,
@@ -48,6 +50,7 @@ import type {
   PlaylistEntry,
   PlaylistInfo,
   PlaylistQualityPreset,
+  PostQueueAction,
   RequestHeaders,
   ScheduleConfig,
   StreamKind,
@@ -77,6 +80,7 @@ const DEFAULT_SCHEDULE: ScheduleConfig = {
   stopEnabled: false,
   stopTime: "07:00",
   deferredUrls: [],
+  postQueueAction: "none",
 };
 
 function extractErrorMessage(err: unknown): string {
@@ -222,6 +226,12 @@ export default function App() {
           deferredUrls: Array.isArray(parsed.deferredUrls)
             ? parsed.deferredUrls.filter((u): u is string => typeof u === "string")
             : [],
+          postQueueAction:
+            parsed.postQueueAction === "quit" ||
+            parsed.postQueueAction === "sleep" ||
+            parsed.postQueueAction === "shutdown"
+              ? parsed.postQueueAction
+              : "none",
         };
       }
     } catch {
@@ -237,6 +247,11 @@ export default function App() {
   const [aboutOpen, setAboutOpen] = useState(false);
   const [batchModalOpen, setBatchModalOpen] = useState(false);
   const [schedulerOpen, setSchedulerOpen] = useState(false);
+  const [editingUrlItemId, setEditingUrlItemId] = useState<string | null>(null);
+  const [powerCountdown, setPowerCountdown] = useState<{
+    action: Exclude<PostQueueAction, "none">;
+    secsLeft: number;
+  } | null>(null);
 
   const [downloads, setDownloads] = useState<DownloadItemState[]>([]);
   const [speedHistory, setSpeedHistory] = useState<number[]>(() => Array(28).fill(0));
@@ -271,6 +286,7 @@ export default function App() {
   const handledHandoffIdsRef = useRef<Set<string>>(new Set());
   const lastStartFiredRef = useRef<string>("");
   const lastStopFiredRef = useRef<string>("");
+  const hadActiveForPowerActionRef = useRef<boolean>(false);
   urlRef.current = url;
   outputDirRef.current = outputDir;
   segmentCountRef.current = segmentCount;
@@ -669,11 +685,11 @@ export default function App() {
               url: message.data.url,
               fileName: message.data.title,
               outputPath: prev?.outputPath ?? null,
-              totalBytes: null,
-              bytesDownloaded: 0,
+              totalBytes: prev?.totalBytes ?? null,
+              bytesDownloaded: prev?.bytesDownloaded ?? 0,
               speedBps: 0,
               elapsedMs: null,
-              supportsRanges: false,
+              supportsRanges: true,
               segmentCount: 1,
               segments: [],
               stageLabel: message.data.needsAudioMerge ? "yt-dlp · video" : "yt-dlp · stream",
@@ -687,6 +703,7 @@ export default function App() {
               bytesDownloaded: message.data.bytesDownloaded,
               totalBytes: message.data.totalBytes,
               speedBps: message.data.speedBytesPerSec,
+              supportsRanges: true,
               stageLabel:
                 message.data.stage === "video"
                   ? "yt-dlp · video"
@@ -694,6 +711,18 @@ export default function App() {
                     ? "yt-dlp · audio"
                     : "yt-dlp · stream",
               status: "downloading",
+            }));
+            break;
+          case "paused":
+            upsertDownload(downloadId, (prev) => ({
+              ...(prev as DownloadItemState),
+              bytesDownloaded: message.data.bytesDownloaded,
+              totalBytes: message.data.totalBytes ?? prev?.totalBytes ?? null,
+              supportsRanges: true,
+              speedBps: 0,
+              stageLabel: "yt-dlp · paused",
+              status: "paused",
+              errorMessage: null,
             }));
             break;
           case "merging":
@@ -997,6 +1026,7 @@ export default function App() {
         setAboutOpen(false);
         setBatchModalOpen(false);
         setSchedulerOpen(false);
+        setEditingUrlItemId(null);
         setContextMenu(null);
         setMediaInfo(null);
         setPlaylistInfo(null);
@@ -1062,7 +1092,7 @@ export default function App() {
         bytesDownloaded: 0,
         speedBps: 0,
         elapsedMs: null,
-        supportsRanges: false,
+        supportsRanges: true,
         segmentCount: 1,
         segments: [],
         stageLabel: "Starting yt-dlp...",
@@ -1104,7 +1134,15 @@ export default function App() {
         markMiniCompleted(downloadId);
       } catch (err) {
         const payload = err as Partial<DownloadErrorPayload>;
-        if (payload?.code === "CANCELLED") {
+        if (payload?.code === "PAUSED") {
+          upsertDownload(downloadId, (prev) => ({
+            ...(prev as DownloadItemState),
+            supportsRanges: true,
+            speedBps: 0,
+            stageLabel: "yt-dlp · paused",
+            status: "paused",
+          }));
+        } else if (payload?.code === "CANCELLED") {
           upsertDownload(downloadId, (prev) => ({
             ...(prev as DownloadItemState),
             speedBps: 0,
@@ -1236,6 +1274,65 @@ export default function App() {
 
   async function handleResume(downloadId: string) {
     setFormError(null);
+    const targetItem = downloads.find((d) => d.id === downloadId);
+
+    if (targetItem?.kind === "media") {
+      const onEvent = attachMediaEventChannel(downloadId);
+      upsertDownload(downloadId, (prev) => ({
+        ...(prev as DownloadItemState),
+        stageLabel: "Resuming yt-dlp...",
+        status: "connecting",
+        errorMessage: null,
+      }));
+
+      try {
+        const result = await invoke<MediaDownloadResult>("resume_media_download", {
+          downloadId,
+          onEvent,
+        });
+        upsertDownload(downloadId, (prev) => ({
+          ...(prev as DownloadItemState),
+          fileName: result.fileName,
+          outputPath: result.outputPath,
+          category: result.category,
+          bytesDownloaded: result.bytesDownloaded,
+          totalBytes: result.bytesDownloaded,
+          elapsedMs: result.elapsedMs,
+          speedBps: 0,
+          stageLabel: result.mergedWithFfmpeg ? "yt-dlp + ffmpeg" : "yt-dlp",
+          status: "completed",
+          errorMessage: null,
+        }));
+        notifyDownloadCompleted(result.fileName);
+        markMiniCompleted(downloadId);
+      } catch (err) {
+        const payload = err as Partial<DownloadErrorPayload>;
+        if (payload?.code === "PAUSED") {
+          upsertDownload(downloadId, (prev) => ({
+            ...(prev as DownloadItemState),
+            supportsRanges: true,
+            speedBps: 0,
+            stageLabel: "yt-dlp · paused",
+            status: "paused",
+          }));
+        } else if (payload?.code === "CANCELLED") {
+          upsertDownload(downloadId, (prev) => ({
+            ...(prev as DownloadItemState),
+            speedBps: 0,
+            status: "cancelled",
+          }));
+        } else {
+          upsertDownload(downloadId, (prev) => ({
+            ...(prev as DownloadItemState),
+            speedBps: 0,
+            status: "failed",
+            errorMessage: extractErrorMessage(err),
+          }));
+        }
+      }
+      return;
+    }
+
     const onEvent = attachHttpEventChannel(downloadId);
 
     upsertDownload(downloadId, (prev) => ({
@@ -1302,6 +1399,27 @@ export default function App() {
     }
   }
 
+  async function handleUpdateDownloadUrl(
+    downloadId: string,
+    newUrl: string,
+    resumeImmediately: boolean,
+  ) {
+    const savedUrl = await invoke<string>("update_download_url", {
+      downloadId,
+      newUrl,
+    });
+    upsertDownload(downloadId, (prev) => ({
+      ...(prev as DownloadItemState),
+      url: savedUrl,
+      status: prev?.status === "failed" ? "paused" : (prev?.status ?? "paused"),
+      errorMessage: null,
+    }));
+    showToast("Download URL updated — partial progress preserved");
+    if (resumeImmediately) {
+      void handleResume(downloadId);
+    }
+  }
+
   async function handleDelete(item: DownloadItemState) {
     try {
       await invoke("delete_download", { downloadId: item.id });
@@ -1342,9 +1460,8 @@ export default function App() {
     downloads
       .filter(
         (d) =>
-          d.kind === "http" &&
-          d.supportsRanges &&
-          (d.status === "downloading" || d.status === "recovering"),
+          (d.status === "downloading" || d.status === "recovering") &&
+          (d.kind === "media" || d.supportsRanges),
       )
       .forEach((d) => {
         void handlePause(d.id);
@@ -1355,10 +1472,9 @@ export default function App() {
     downloads
       .filter(
         (d) =>
-          d.kind === "http" &&
-          d.supportsRanges &&
-          d.segments.length > 0 &&
-          d.status === "paused",
+          d.status === "paused" &&
+          ((d.kind === "http" && d.supportsRanges && d.segments.length > 0) ||
+            (d.kind === "media" && d.supportsRanges)),
       )
       .forEach((d) => {
         void handleResume(d.id);
@@ -1574,15 +1690,17 @@ export default function App() {
           aggregateSpeedBps += item.speedBps;
         }
         if (
-          item.kind === "http" &&
-          item.supportsRanges &&
-          (item.status === "downloading" || item.status === "recovering")
+          (item.status === "downloading" || item.status === "recovering") &&
+          (item.kind === "media" || item.supportsRanges)
         ) {
           canPauseAll = true;
         }
       } else if (item.status === "paused") {
         pausedCount += 1;
-        if (item.kind === "http" && item.supportsRanges && item.segments.length > 0) {
+        if (
+          (item.kind === "http" && item.supportsRanges && item.segments.length > 0) ||
+          (item.kind === "media" && item.supportsRanges)
+        ) {
           canResumeAll = true;
         }
       } else if (item.status === "completed") {
@@ -1606,6 +1724,45 @@ export default function App() {
   }, [downloads]);
 
   aggregateSpeedRef.current = stats.aggregateSpeedBps;
+
+  // Trigger a 15-second cancelable countdown when the last active download finishes
+  // and a Post-Queue Power Action (Quit / Sleep / Shut Down) is armed.
+  useEffect(() => {
+    const action = schedule.postQueueAction ?? "none";
+    if (stats.activeCount > 0) {
+      hadActiveForPowerActionRef.current = true;
+      if (powerCountdown) {
+        setPowerCountdown(null);
+      }
+      return;
+    }
+
+    if (hadActiveForPowerActionRef.current && action !== "none") {
+      hadActiveForPowerActionRef.current = false;
+      setPowerCountdown({ action, secsLeft: 15 });
+      void invoke("open_main_from_mini").catch(() => {});
+    }
+  }, [stats.activeCount, schedule.postQueueAction, powerCountdown]);
+
+  useEffect(() => {
+    if (!powerCountdown) return;
+    if (powerCountdown.secsLeft <= 0) {
+      const actionToRun = powerCountdown.action;
+      setPowerCountdown(null);
+      updateSchedule({ ...schedule, postQueueAction: "none" });
+      void invoke("execute_post_queue_action", { action: actionToRun }).catch((err) => {
+        setFormError(extractErrorMessage(err));
+      });
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      setPowerCountdown((prev) =>
+        prev ? { ...prev, secsLeft: prev.secsLeft - 1 } : null,
+      );
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [powerCountdown, schedule, updateSchedule]);
 
   // Build snapshot for the compact floating mini-window and sync it reactively.
   const miniSnapshot: MiniWindowSnapshot = useMemo(() => {
@@ -1777,6 +1934,9 @@ export default function App() {
   const contextMenuItem = contextMenu
     ? downloads.find((d) => d.id === contextMenu.itemId) ?? null
     : null;
+  const editingUrlItem = editingUrlItemId
+    ? downloads.find((d) => d.id === editingUrlItemId) ?? null
+    : null;
 
   const visibleDownloads = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -1847,7 +2007,7 @@ export default function App() {
           onInspectPlaylist={() => void handleInspectPlaylist()}
           onOpenBatchImport={() => setBatchModalOpen(true)}
           onOpenScheduler={() => setSchedulerOpen(true)}
-          scheduleActive={schedule.enabled}
+          scheduleActive={schedule.enabled || (schedule.postQueueAction ?? "none") !== "none"}
           scheduledCount={schedule.deferredUrls.length}
           canPauseAll={stats.canPauseAll}
           canResumeAll={stats.canResumeAll}
@@ -1859,6 +2019,36 @@ export default function App() {
         />
 
         <main className="workspace-content">
+          {powerCountdown && (
+            <div className="banner-clipboard" role="alert">
+              <div className="banner-clipboard-info">
+                <Power size={15} />
+                <span>
+                  All transfers finished —{" "}
+                  <strong>
+                    {powerCountdown.action === "quit"
+                      ? "quitting SpliceDM"
+                      : powerCountdown.action === "sleep"
+                        ? "putting computer to sleep"
+                        : "shutting down computer"}
+                  </strong>{" "}
+                  in <strong>{powerCountdown.secsLeft}s</strong>
+                </span>
+              </div>
+              <div className="banner-clipboard-actions">
+                <button
+                  type="button"
+                  className="btn-primary btn-xs"
+                  onClick={() => {
+                    setPowerCountdown(null);
+                    updateSchedule({ ...schedule, postQueueAction: "none" });
+                  }}
+                >
+                  Cancel Action
+                </button>
+              </div>
+            </div>
+          )}
           {clipboardCandidate && (
             <div className="banner-clipboard" role="status">
               <div className="banner-clipboard-info">
@@ -1993,6 +2183,7 @@ export default function App() {
                   onCancel={() => void handleCancel(item.id)}
                   onOpenFile={(path) => void handleOpenFile(path)}
                   onReveal={(path) => void handleRevealInFolder(path)}
+                  onEditUrl={() => setEditingUrlItemId(item.id)}
                   onDelete={() => void handleDelete(item)}
                   onContextMenu={(e) => {
                     e.preventDefault();
@@ -2033,6 +2224,7 @@ export default function App() {
           onToggleExpand={() => toggleExpand(contextMenuItem.id)}
           onCopyUrl={(u) => void copyTextWithToast(u, "Source URL")}
           onCopyPath={(p) => void copyTextWithToast(p, "File path")}
+          onEditUrl={() => setEditingUrlItemId(contextMenuItem.id)}
           onDelete={() => void handleDelete(contextMenuItem)}
         />
       )}
@@ -2123,6 +2315,16 @@ export default function App() {
           onThemeChange={setTheme}
           onOpenAbout={() => setAboutOpen(true)}
           onClose={() => setSettingsOpen(false)}
+        />
+      )}
+
+      {editingUrlItem && (
+        <UpdateUrlModal
+          item={editingUrlItem}
+          onSave={(newUrl, resumeNow) =>
+            handleUpdateDownloadUrl(editingUrlItem.id, newUrl, resumeNow)
+          }
+          onClose={() => setEditingUrlItemId(null)}
         />
       )}
 
