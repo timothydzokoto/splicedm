@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Privacy Policy — SpliceDM &amp; Browser Companion</title>
+    <link rel="icon" type="image/png" href="./logo.png" />
+    <style>
+      :root {
+        --bg: #090b10;
+        --card: #141926;
+        --border: rgba(255, 255, 255, 0.09);
+        --text: #f3f6fc;
+        --soft: #9aa7bd;
+        --accent: #60a5fa;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.65;
+      }
+      .wrap {
+        max-width: 760px;
+        margin: 0 auto;
+        padding: 44px 22px 68px;
+      }
+      .back {
+        display: inline-block;
+        margin-bottom: 22px;
+        color: var(--accent);
+        text-decoration: none;
+        font-size: 13.5px;
+        font-weight: 600;
+      }
+      .card {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        padding: 28px 30px;
+      }
+      h1 { margin: 0 0 6px; font-size: 26px; letter-spacing: -0.02em; }
+      .meta { margin: 0 0 24px; color: var(--soft); font-size: 13px; }
+      h2 { margin: 26px 0 10px; font-size: 17px; }
+      p, li { color: var(--soft); font-size: 14.5px; }
+      ul { padding-left: 20px; }
+      code {
+        background: rgba(255, 255, 255, 0.08);
+        padding: 1px 6px;
+        border-radius: 5px;
+        color: var(--text);
+        font-size: 13px;
+      }
+      a { color: var(--accent); }
+    </style>
+  </head>
+  <body>
+    <main class="wrap">
+      <a class="back" href="./index.html">&larr; Back to SpliceDM</a>
+      <article class="card">
+        <h1>Privacy Policy</h1>
+        <p class="meta">Effective Date: December 3, 2026 · Applies to SpliceDM Desktop &amp; SpliceDM Browser Companion</p>
+
+        <h2>1. Zero Telemetry &amp; Zero Data Collection</h2>
+        <p>
+          <strong>SpliceDM does not collect, transmit, sell, or store any personal data on remote servers.</strong>
+          There are no analytics scripts, no crash-reporting beacons, no advertising SDKs, and no
+          user accounts.
+        </p>
+
+        <h2>2. Strictly Local Processing</h2>
+        <p>
+          When you initiate a download or click the floating video button, the SpliceDM Browser
+          Companion communicates exclusively with the locally installed SpliceDM desktop application
+          on your own device via the browser's <strong>Native Messaging API</strong> and an
+          authenticated local loopback socket (<code>127.0.0.1</code>).
+        </p>
+
+        <h2>3. Why Browser Permissions Are Requested</h2>
+        <ul>
+          <li><code>downloads</code>: Detects newly initiated browser downloads so SpliceDM can accelerate them when interception is enabled.</li>
+          <li><code>cookies</code>: Reads cookies only for the specific download URL being handed off (or refreshed after an HTTP 403 expiration) so authenticated downloads succeed. Cookies are never sent anywhere except directly to the original file server by your local SpliceDM app.</li>
+          <li><code>webRequest</code> &amp; <code>&lt;all_urls&gt;</code>: Detects HLS (<code>.m3u8</code>) and DASH (<code>.mpd</code>) media streams in the active tab and captures the required <code>Referer</code> / <code>User-Agent</code> headers locally in volatile session memory.</li>
+          <li><code>contextMenus</code>: Adds right-click <em>"Download with SpliceDM"</em> and <em>"Send Page Video to SpliceDM"</em> actions.</li>
+          <li><code>tabs</code>: Associates detected media streams with the active tab and clears them automatically when the tab closes or navigates.</li>
+          <li><code>storage</code>: Saves your extension preferences locally (interception toggle, floating button toggle, and domain/extension skip filters).</li>
+          <li><code>alarms</code> &amp; <code>nativeMessaging</code>: Keeps the local Native Messaging bridge synchronized with your local SpliceDM desktop app.</li>
+        </ul>
+
+        <h2>4. Local Storage on Your Device</h2>
+        <p>
+          Download history, partial segment offsets, and preferences are stored locally in a SQLite
+          database inside your operating system's standard application data folder. You can clear or
+          delete records at any time from within SpliceDM.
+        </p>
+
+        <h2>5. Open Source Transparency &amp; Contact</h2>
+        <p>
+          SpliceDM is open-source under the MIT License. You can audit the full source code or open
+          a privacy question at
+          <a href="https://github.com/timothydzokoto/splicedm" target="_blank" rel="noreferrer">
+            github.com/timothydzokoto/splicedm
+          </a>.
+        </p>
+      </article>
+    </main>
+  </body>
+</html>

@@ -1,0 +1,985 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>SpliceDM — Fast, Open-Source Cross-Platform Download Manager</title>
+    <meta
+      name="description"
+      content="SpliceDM is a modern, open-source Internet Download Manager (IDM) alternative built in Rust & Tauri v2 with 16-segment work stealing, resumable yt-dlp + ffmpeg streaming, and a Manifest V3 browser companion."
+    />
+    <link rel="icon" type="image/png" href="./logo.png" />
+    <style>
+      :root {
+        --bg: #090b10;
+        --bg-elev: #11151f;
+        --bg-card: #141926;
+        --border: rgba(255, 255, 255, 0.08);
+        --border-strong: rgba(255, 255, 255, 0.15);
+        --text: #f3f6fc;
+        --text-soft: #9aa7bd;
+        --text-muted: #6c7890;
+        --accent: #3b82f6;
+        --accent-bright: #38bdf8;
+        --accent-soft: rgba(59, 130, 246, 0.14);
+        --green: #22c55e;
+        --green-soft: rgba(34, 197, 94, 0.14);
+        --purple: #a855f7;
+        --purple-soft: rgba(168, 85, 247, 0.14);
+        --radius: 14px;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html {
+        scroll-behavior: smooth;
+      }
+
+      body {
+        margin: 0;
+        font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background:
+          radial-gradient(900px 460px at 50% -80px, rgba(59, 130, 246, 0.18), transparent 70%),
+          radial-gradient(640px 380px at 88% 12%, rgba(56, 189, 248, 0.1), transparent 65%),
+          var(--bg);
+        color: var(--text);
+        line-height: 1.55;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      a {
+        color: inherit;
+        text-decoration: none;
+      }
+
+      .container {
+        width: 100%;
+        max-width: 1100px;
+        margin: 0 auto;
+        padding: 0 22px;
+      }
+
+      /* Nav */
+      .nav {
+        position: sticky;
+        top: 0;
+        z-index: 40;
+        backdrop-filter: blur(12px);
+        background: rgba(9, 11, 16, 0.78);
+        border-bottom: 1px solid var(--border);
+      }
+
+      .nav-inner {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        height: 64px;
+        gap: 16px;
+      }
+
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        font-weight: 800;
+        font-size: 17px;
+        letter-spacing: -0.02em;
+      }
+
+      .brand img {
+        width: 30px;
+        height: 30px;
+        border-radius: 8px;
+      }
+
+      .nav-links {
+        display: flex;
+        align-items: center;
+        gap: 22px;
+        font-size: 13.5px;
+        color: var(--text-soft);
+        font-weight: 500;
+      }
+
+      .nav-links a:hover {
+        color: var(--text);
+      }
+
+      .nav-cta {
+        padding: 7px 14px;
+        border-radius: 9px;
+        background: var(--accent);
+        color: #fff !important;
+        font-weight: 600;
+        font-size: 13px;
+        transition: filter 140ms ease;
+      }
+
+      .nav-cta:hover {
+        filter: brightness(1.1);
+      }
+
+      /* Hero */
+      .hero {
+        padding: 76px 0 48px;
+        text-align: center;
+      }
+
+      .pill-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 5px 13px;
+        border-radius: 999px;
+        background: var(--accent-soft);
+        border: 1px solid rgba(59, 130, 246, 0.32);
+        color: #93c5fd;
+        font-size: 12.5px;
+        font-weight: 600;
+        margin-bottom: 20px;
+      }
+
+      .pill-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: var(--green);
+        box-shadow: 0 0 8px var(--green);
+      }
+
+      .hero h1 {
+        margin: 0 auto 18px;
+        max-width: 780px;
+        font-size: clamp(34px, 5.4vw, 56px);
+        font-weight: 850;
+        letter-spacing: -0.035em;
+        line-height: 1.08;
+      }
+
+      .gradient-text {
+        background: linear-gradient(95deg, #60a5fa, #38bdf8 55%, #c084fc);
+        -webkit-background-clip: text;
+        background-clip: text;
+        color: transparent;
+      }
+
+      .hero-sub {
+        margin: 0 auto 30px;
+        max-width: 640px;
+        font-size: 16.5px;
+        color: var(--text-soft);
+      }
+
+      .hero-actions {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: center;
+        gap: 12px;
+        margin-bottom: 14px;
+      }
+
+      .btn-primary {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        padding: 13px 22px;
+        border-radius: 11px;
+        background: linear-gradient(135deg, #2563eb, #3b82f6);
+        color: #fff;
+        font-weight: 700;
+        font-size: 14.5px;
+        box-shadow: 0 10px 28px rgba(37, 99, 235, 0.35);
+        transition: transform 140ms ease, filter 140ms ease;
+      }
+
+      .btn-primary:hover {
+        transform: translateY(-1px);
+        filter: brightness(1.08);
+      }
+
+      .btn-secondary {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 13px 20px;
+        border-radius: 11px;
+        background: var(--bg-elev);
+        border: 1px solid var(--border-strong);
+        color: var(--text);
+        font-weight: 600;
+        font-size: 14px;
+        transition: border-color 140ms ease, background 140ms ease;
+      }
+
+      .btn-secondary:hover {
+        border-color: rgba(255, 255, 255, 0.28);
+        background: #181e2c;
+      }
+
+      .os-links {
+        font-size: 12.5px;
+        color: var(--text-muted);
+      }
+
+      .os-links a {
+        color: var(--text-soft);
+        text-decoration: underline;
+        text-underline-offset: 3px;
+      }
+
+      .os-links a:hover {
+        color: var(--accent-bright);
+      }
+
+      /* Visual Showcase Mockup */
+      .showcase {
+        position: relative;
+        margin: 46px auto 0;
+        max-width: 920px;
+        text-align: left;
+      }
+
+      .mock-window {
+        background: #0e121b;
+        border: 1px solid var(--border-strong);
+        border-radius: 16px;
+        overflow: hidden;
+        box-shadow: 0 28px 80px rgba(0, 0, 0, 0.58);
+      }
+
+      .mock-titlebar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 11px 16px;
+        background: #141925;
+        border-bottom: 1px solid var(--border);
+      }
+
+      .mock-dots {
+        display: flex;
+        gap: 7px;
+      }
+
+      .mock-dots span {
+        width: 11px;
+        height: 11px;
+        border-radius: 50%;
+        background: rgba(255, 255, 255, 0.16);
+      }
+
+      .mock-dots span:nth-child(1) { background: #ef4444; }
+      .mock-dots span:nth-child(2) { background: #f59e0b; }
+      .mock-dots span:nth-child(3) { background: #22c55e; }
+
+      .mock-speed {
+        font-size: 12px;
+        font-weight: 700;
+        color: var(--accent-bright);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .mock-content {
+        display: grid;
+        grid-template-columns: 190px 1fr;
+        min-height: 290px;
+      }
+
+      .mock-sidebar {
+        padding: 16px;
+        border-right: 1px solid var(--border);
+        background: #0c1018;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        font-size: 12.5px;
+        color: var(--text-soft);
+      }
+
+      .mock-nav-item {
+        display: flex;
+        justify-content: space-between;
+        padding: 7px 10px;
+        border-radius: 8px;
+      }
+
+      .mock-nav-active {
+        background: var(--accent-soft);
+        color: #93c5fd;
+        font-weight: 600;
+      }
+
+      .mock-list {
+        padding: 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 11px;
+      }
+
+      .mock-row {
+        padding: 12px 14px;
+        border-radius: 11px;
+        background: #141926;
+        border: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .mock-row-active {
+        border-color: rgba(59, 130, 246, 0.38);
+      }
+
+      .mock-row-top {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 10px;
+        font-size: 13px;
+        font-weight: 600;
+      }
+
+      .mock-chip {
+        padding: 2px 8px;
+        border-radius: 999px;
+        font-size: 10.5px;
+        font-weight: 700;
+      }
+
+      .chip-blue { background: var(--accent-soft); color: #93c5fd; }
+      .chip-purple { background: var(--purple-soft); color: #d8b4fe; }
+      .chip-green { background: var(--green-soft); color: #86efac; }
+
+      .mock-bar {
+        height: 6px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.08);
+        overflow: hidden;
+      }
+
+      .mock-fill {
+        height: 100%;
+        border-radius: 999px;
+        background: linear-gradient(90deg, #2563eb, #38bdf8);
+      }
+
+      .mock-fill-green {
+        background: var(--green);
+      }
+
+      .mock-segments {
+        display: grid;
+        grid-template-columns: repeat(8, 1fr);
+        gap: 4px;
+      }
+
+      .mock-seg {
+        height: 4px;
+        border-radius: 2px;
+        background: rgba(255, 255, 255, 0.08);
+        overflow: hidden;
+      }
+
+      .mock-seg > i {
+        display: block;
+        height: 100%;
+        background: var(--accent-bright);
+      }
+
+      .mock-seg > i.done {
+        background: var(--green);
+      }
+
+      .mock-meta {
+        display: flex;
+        justify-content: space-between;
+        font-size: 11.5px;
+        color: var(--text-soft);
+        font-variant-numeric: tabular-nums;
+      }
+
+      /* Floating Mini Window Callout */
+      .mock-mini {
+        position: absolute;
+        right: -14px;
+        bottom: -22px;
+        width: 315px;
+        background: #141926;
+        border: 1px solid rgba(56, 189, 248, 0.45);
+        border-radius: 13px;
+        box-shadow: 0 22px 54px rgba(0, 0, 0, 0.72);
+        overflow: hidden;
+      }
+
+      .mock-mini-hdr {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 8px 12px;
+        background: #0d111a;
+        border-bottom: 1px solid var(--border);
+        font-size: 11.5px;
+        font-weight: 700;
+      }
+
+      .mock-mini-body {
+        padding: 10px 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 7px;
+      }
+
+      /* Sections */
+      section.block {
+        padding: 72px 0 24px;
+      }
+
+      .section-title {
+        text-align: center;
+        margin: 0 0 10px;
+        font-size: clamp(24px, 3.2vw, 34px);
+        font-weight: 800;
+        letter-spacing: -0.025em;
+      }
+
+      .section-sub {
+        text-align: center;
+        margin: 0 auto 38px;
+        max-width: 600px;
+        color: var(--text-soft);
+        font-size: 15px;
+      }
+
+      .grid-3 {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 16px;
+      }
+
+      .card {
+        padding: 20px;
+        border-radius: var(--radius);
+        background: var(--bg-card);
+        border: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        gap: 9px;
+      }
+
+      .card-tag {
+        display: inline-flex;
+        width: fit-content;
+        padding: 3px 9px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-weight: 700;
+        background: var(--accent-soft);
+        color: #93c5fd;
+      }
+
+      .card h3 {
+        margin: 0;
+        font-size: 16px;
+        font-weight: 700;
+      }
+
+      .card p {
+        margin: 0;
+        font-size: 13.5px;
+        color: var(--text-soft);
+      }
+
+      /* Comparison table */
+      .table-wrap {
+        overflow-x: auto;
+        border-radius: var(--radius);
+        border: 1px solid var(--border);
+        background: var(--bg-card);
+      }
+
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 13.5px;
+      }
+
+      th, td {
+        padding: 13px 16px;
+        text-align: left;
+        border-bottom: 1px solid var(--border);
+      }
+
+      th {
+        background: #101522;
+        color: var(--text-soft);
+        font-weight: 700;
+        font-size: 12.5px;
+      }
+
+      tr:last-child td {
+        border-bottom: none;
+      }
+
+      .yes { color: var(--green); font-weight: 700; }
+      .no { color: var(--text-muted); }
+
+      /* Install steps */
+      .steps {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 16px;
+      }
+
+      .step-num {
+        width: 28px;
+        height: 28px;
+        border-radius: 8px;
+        background: var(--accent-soft);
+        color: #93c5fd;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        font-weight: 800;
+        font-size: 13px;
+      }
+
+      .code-block {
+        margin-top: 18px;
+        padding: 14px 16px;
+        border-radius: 10px;
+        background: #0d111a;
+        border: 1px solid var(--border);
+        font-family: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+        font-size: 12.5px;
+        color: #cbd5e1;
+        overflow-x: auto;
+      }
+
+      /* Footer */
+      footer {
+        margin-top: 72px;
+        padding: 32px 0 44px;
+        border-top: 1px solid var(--border);
+        font-size: 13px;
+        color: var(--text-muted);
+      }
+
+      .footer-inner {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 14px;
+      }
+
+      .footer-links {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 18px;
+      }
+
+      .footer-links a:hover {
+        color: var(--text);
+      }
+
+      @media (max-width: 860px) {
+        .grid-3, .steps { grid-template-columns: 1fr; }
+        .mock-content { grid-template-columns: 1fr; }
+        .mock-sidebar { display: none; }
+        .mock-mini { position: static; width: 100%; margin-top: 12px; }
+        .nav-links { gap: 12px; }
+        .hide-sm { display: none; }
+      }
+    </style>
+  </head>
+  <body>
+    <header class="nav">
+      <div class="container nav-inner">
+        <a class="brand" href="#">
+          <img src="./logo.png" alt="SpliceDM logo" />
+          <span>SpliceDM</span>
+        </a>
+        <nav class="nav-links">
+          <a href="#features" class="hide-sm">Features</a>
+          <a href="#compare" class="hide-sm">Compare</a>
+          <a href="#download" class="hide-sm">Install</a>
+          <a href="./privacy.html">Privacy</a>
+          <a href="https://github.com/timothydzokoto/splicedm" target="_blank" rel="noreferrer">
+            GitHub
+          </a>
+          <a href="#download" class="nav-cta">Download</a>
+        </nav>
+      </div>
+    </header>
+
+    <main>
+      <section class="hero">
+        <div class="container">
+          <div class="pill-badge">
+            <span class="pill-dot"></span>
+            <span id="version-label">Open Source · v0.6.0 · Rust &amp; Tauri v2</span>
+          </div>
+
+          <h1>
+            The modern, <span class="gradient-text">cross-platform IDM</span> built in Rust.
+          </h1>
+
+          <p class="hero-sub">
+            16-segment parallel HTTP acceleration with dynamic work stealing, resumable
+            <code>yt-dlp</code> + <code>ffmpeg</code> video &amp; playlist downloads, a compact
+            floating progress window, and a Manifest V3 browser companion — completely free and
+            adware-free.
+          </p>
+
+          <div class="hero-actions" id="download">
+            <a
+              id="primary-dl-btn"
+              class="btn-primary"
+              href="https://github.com/timothydzokoto/splicedm/releases/latest"
+              target="_blank"
+              rel="noreferrer"
+            >
+              <span id="primary-dl-text">Download Latest Release</span>
+            </a>
+            <a
+              class="btn-secondary"
+              href="https://github.com/timothydzokoto/splicedm"
+              target="_blank"
+              rel="noreferrer"
+            >
+              View Source on GitHub
+            </a>
+          </div>
+
+          <p class="os-links">
+            Also available for
+            <a id="dl-win" href="https://github.com/timothydzokoto/splicedm/releases/latest">Windows (.exe / .msi)</a> ·
+            <a id="dl-mac-arm" href="https://github.com/timothydzokoto/splicedm/releases/latest">macOS Apple Silicon</a> ·
+            <a id="dl-mac-x64" href="https://github.com/timothydzokoto/splicedm/releases/latest">macOS Intel</a> ·
+            <a id="dl-linux" href="https://github.com/timothydzokoto/splicedm/releases/latest">Linux (.AppImage / .deb)</a> ·
+            <a id="dl-ext" href="https://github.com/timothydzokoto/splicedm/releases/latest">Browser Extension (.zip)</a>
+          </p>
+
+          <div class="showcase">
+            <div class="mock-window">
+              <div class="mock-titlebar">
+                <div class="mock-dots"><span></span><span></span><span></span></div>
+                <span style="font-size: 12px; color: var(--text-soft); font-weight: 600;">
+                  SpliceDM — Active Transfers
+                </span>
+                <span class="mock-speed">48.6 MB/s</span>
+              </div>
+              <div class="mock-content">
+                <aside class="mock-sidebar">
+                  <div class="mock-nav-item mock-nav-active"><span>All Downloads</span><span>14</span></div>
+                  <div class="mock-nav-item"><span>Active</span><span>2</span></div>
+                  <div class="mock-nav-item"><span>Paused</span><span>1</span></div>
+                  <div class="mock-nav-item"><span>Completed</span><span>11</span></div>
+                  <div style="height: 1px; background: var(--border); margin: 4px 0;"></div>
+                  <div class="mock-nav-item"><span>Video</span><span>6</span></div>
+                  <div class="mock-nav-item"><span>Programs</span><span>4</span></div>
+                  <div class="mock-nav-item"><span>Compressed</span><span>4</span></div>
+                </aside>
+                <div class="mock-list">
+                  <div class="mock-row mock-row-active">
+                    <div class="mock-row-top">
+                      <span>ubuntu-24.04.2-desktop-amd64.iso</span>
+                      <span class="mock-chip chip-blue">8x segments</span>
+                    </div>
+                    <div class="mock-bar"><div class="mock-fill" style="width: 72%;"></div></div>
+                    <div class="mock-segments">
+                      <div class="mock-seg"><i class="done" style="width: 100%;"></i></div>
+                      <div class="mock-seg"><i class="done" style="width: 100%;"></i></div>
+                      <div class="mock-seg"><i style="width: 84%;"></i></div>
+                      <div class="mock-seg"><i style="width: 68%;"></i></div>
+                      <div class="mock-seg"><i style="width: 91%;"></i></div>
+                      <div class="mock-seg"><i style="width: 55%;"></i></div>
+                      <div class="mock-seg"><i style="width: 62%;"></i></div>
+                      <div class="mock-seg"><i style="width: 49%;"></i></div>
+                    </div>
+                    <div class="mock-meta">
+                      <span>4.18 GB / 5.80 GB (72.1%)</span>
+                      <span style="color: var(--accent-bright); font-weight: 600;">34.2 MB/s · 47s left</span>
+                    </div>
+                  </div>
+
+                  <div class="mock-row">
+                    <div class="mock-row-top">
+                      <span>Rust Systems Architecture — 4K Lecture.mp4</span>
+                      <span class="mock-chip chip-purple">yt-dlp · resumable</span>
+                    </div>
+                    <div class="mock-bar"><div class="mock-fill" style="width: 44%; background: linear-gradient(90deg, #7c3aed, #a855f7);"></div></div>
+                    <div class="mock-meta">
+                      <span>512 MB / 1.16 GB (44.1%)</span>
+                      <span style="color: #d8b4fe; font-weight: 600;">14.4 MB/s · 45s left</span>
+                    </div>
+                  </div>
+
+                  <div class="mock-row">
+                    <div class="mock-row-top">
+                      <span>design-assets-bundle-v4.zip</span>
+                      <span class="mock-chip chip-green">Completed · SHA-256 verified</span>
+                    </div>
+                    <div class="mock-bar"><div class="mock-fill mock-fill-green" style="width: 100%;"></div></div>
+                    <div class="mock-meta">
+                      <span>842.0 MB</span>
+                      <span>Finished in 19.4s</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="mock-mini" aria-label="Compact floating progress window preview">
+              <div class="mock-mini-hdr">
+                <span>SpliceDM · Compact Mode</span>
+                <span style="color: var(--green);">Auto-hides when done</span>
+              </div>
+              <div class="mock-mini-body">
+                <div style="font-size: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
+                  Browser Video (1080p MP4 + Subtitles)
+                </div>
+                <div class="mock-bar"><div class="mock-fill" style="width: 86%;"></div></div>
+                <div class="mock-meta">
+                  <span>128.4 MB / 149.2 MB · 86%</span>
+                  <span style="color: var(--accent-bright); font-weight: 700;">16.8 MB/s</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="block" id="features">
+        <div class="container">
+          <h2 class="section-title">Everything you love about IDM, rebuilt for today</h2>
+          <p class="section-sub">
+            Zero Java bloat, zero adware, native Rust speed, and first-class streaming media support
+            across Windows, macOS, and Linux.
+          </p>
+
+          <div class="grid-3">
+            <article class="card">
+              <span class="card-tag">HTTP Engine</span>
+              <h3>Dynamic Work Stealing</h3>
+              <p>
+                Splits files into up to 16 parallel HTTP Range streams. Fast segments automatically
+                split slow remaining chunks in half to saturate your bandwidth.
+              </p>
+            </article>
+
+            <article class="card">
+              <span class="card-tag">Streaming</span>
+              <h3>Resumable yt-dlp + FFmpeg</h3>
+              <p>
+                Download YouTube videos, full playlists, HLS (.m3u8), and DASH (.mpd) streams with
+                pause/resume, lossless audio merging, and embedded English subtitles.
+              </p>
+            </article>
+
+            <article class="card">
+              <span class="card-tag">Floating UI</span>
+              <h3>Compact Mini-Window</h3>
+              <p>
+                When SpliceDM is in the tray, browser downloads open a sleek bottom-right progress
+                card with Open/Folder actions and auto-hide cleanly when finished.
+              </p>
+            </article>
+
+            <article class="card">
+              <span class="card-tag">Browser Companion</span>
+              <h3>Smart 403 CDN Recovery</h3>
+              <p>
+                Intercepts downloads, adds an IDM-style floating video button, right-click menus,
+                skip filters, and refreshes expired CDN tokens mid-transfer automatically.
+              </p>
+            </article>
+
+            <article class="card">
+              <span class="card-tag">Power Controls</span>
+              <h3>Throttle, Proxy &amp; Scheduler</h3>
+              <p>
+                Live token-bucket speed caps, HTTP/HTTPS/SOCKS5 proxies, Force Start queue override,
+                expired-link replacement without losing progress, and overnight Sleep/Shut Down.
+              </p>
+            </article>
+
+            <article class="card">
+              <span class="card-tag">Reliability</span>
+              <h3>SQLite Crash Recovery</h3>
+              <p>
+                Checkpoints exact segment byte offsets in WAL-mode SQLite, sorts files into category
+                folders, and verifies file integrity with built-in SHA-256 hashing.
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section class="block" id="compare">
+        <div class="container">
+          <h2 class="section-title">How SpliceDM compares</h2>
+          <p class="section-sub">Built from scratch to combine IDM's speed with modern UX and open-source transparency.</p>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Feature</th>
+                  <th>SpliceDM</th>
+                  <th>IDM</th>
+                  <th>JDownloader 2</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Windows, macOS &amp; Linux</td>
+                  <td class="yes">Yes (Native)</td>
+                  <td class="no">Windows only</td>
+                  <td class="yes">Yes (Java)</td>
+                </tr>
+                <tr>
+                  <td>Multi-segment dynamic work stealing</td>
+                  <td class="yes">Yes (1–16x)</td>
+                  <td class="yes">Yes</td>
+                  <td class="yes">Yes</td>
+                </tr>
+                <tr>
+                  <td>Built-in YouTube / HLS / Playlist engine</td>
+                  <td class="yes">yt-dlp + ffmpeg</td>
+                  <td>Partial</td>
+                  <td class="yes">Yes</td>
+                </tr>
+                <tr>
+                  <td>Compact floating browser progress window</td>
+                  <td class="yes">Yes (auto-hides)</td>
+                  <td class="yes">Yes</td>
+                  <td class="no">No</td>
+                </tr>
+                <tr>
+                  <td>100% Open Source &amp; Zero Adware</td>
+                  <td class="yes">MIT Licensed</td>
+                  <td class="no">Paid (\$25)</td>
+                  <td class="no">Adware installer</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section class="block">
+        <div class="container">
+          <h2 class="section-title">Up and running in 60 seconds</h2>
+          <p class="section-sub">No Python install, no FFmpeg setup, no shell scripts required.</p>
+
+          <div class="steps">
+            <div class="card">
+              <span class="step-num">1</span>
+              <h3>Install SpliceDM</h3>
+              <p>
+                Download the installer for Windows, macOS, or Linux. <code>yt-dlp</code>,
+                <code>ffmpeg</code>, and the Native Messaging host are bundled inside.
+              </p>
+            </div>
+            <div class="card">
+              <span class="step-num">2</span>
+              <h3>Add Browser Companion</h3>
+              <p>
+                Load the Manifest V3 companion in Chrome, Edge, Brave, Vivaldi, or Firefox to catch
+                file downloads and display the floating video download pill.
+              </p>
+            </div>
+            <div class="card">
+              <span class="step-num">3</span>
+              <h3>One-Click Host Link</h3>
+              <p>
+                Open <strong>Settings → Integrations → Register Host</strong> inside SpliceDM to
+                connect your browser with zero admin privileges.
+              </p>
+            </div>
+          </div>
+
+          <div class="code-block">
+            # macOS Note (unsigned GitHub .dmg builds): run once after dragging SpliceDM to Applications<br />
+            xattr -dr com.apple.quarantine /Applications/SpliceDM.app
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <div class="container footer-inner">
+        <div>
+          Built by
+          <a href="https://github.com/timothydzokoto" target="_blank" rel="noreferrer" style="color: var(--text); font-weight: 600;">
+            Timothy Dzokoto
+          </a>
+          · MIT License
+        </div>
+        <div class="footer-links">
+          <a href="https://github.com/timothydzokoto/splicedm" target="_blank" rel="noreferrer">GitHub Repo</a>
+          <a href="https://github.com/timothydzokoto/splicedm/releases" target="_blank" rel="noreferrer">Releases</a>
+          <a href="https://github.com/timothydzokoto/splicedm/issues" target="_blank" rel="noreferrer">Report a Bug</a>
+          <a href="./privacy.html">Privacy Policy</a>
+        </div>
+      </div>
+    </footer>
+
+    <script>
+      (async function hydrateLatestRelease() {
+        const ua = navigator.userAgent.toLowerCase();
+        const isWin = ua.includes("windows");
+        const isMac = ua.includes("mac os") || ua.includes("macintosh");
+        const isLinux = ua.includes("linux") && !ua.includes("android");
+
+        const primaryBtn = document.getElementById("primary-dl-btn");
+        const primaryText = document.getElementById("primary-dl-text");
+        const versionLabel = document.getElementById("version-label");
+
+        if (isWin) primaryText.textContent = "Download for Windows (x64)";
+        else if (isMac) primaryText.textContent = "Download for macOS";
+        else if (isLinux) primaryText.textContent = "Download for Linux";
+
+        try {
+          const res = await fetch("https://api.github.com/repos/timothydzokoto/splicedm/releases/latest");
+          if (!res.ok) return;
+          const release = await res.json();
+          if (release.tag_name) {
+            versionLabel.textContent = `Open Source · ${release.tag_name} · Rust & Tauri v2`;
+          }
+          const assets = Array.isArray(release.assets) ? release.assets : [];
+          const findAsset = (pred) => assets.find((a) => pred((a.name || "").toLowerCase()));
+
+          const winExe = findAsset((n) => n.endsWith(".exe") && n.includes("setup")) || findAsset((n) => n.endsWith(".msi"));
+          const macArm = findAsset((n) => n.endsWith(".dmg") && (n.includes("aarch64") || n.includes("arm64")));
+          const macX64 = findAsset((n) => n.endsWith(".dmg") && (n.includes("x64") || n.includes("x86_64")));
+          const linuxApp = findAsset((n) => n.endsWith(".appimage")) || findAsset((n) => n.endsWith(".deb"));
+          const extZip = findAsset((n) => n.includes("extension") && n.endsWith(".zip"));
+
+          if (winExe) document.getElementById("dl-win").href = winExe.browser_download_url;
+          if (macArm) document.getElementById("dl-mac-arm").href = macArm.browser_download_url;
+          if (macX64) document.getElementById("dl-mac-x64").href = macX64.browser_download_url;
+          if (linuxApp) document.getElementById("dl-linux").href = linuxApp.browser_download_url;
+          if (extZip) document.getElementById("dl-ext").href = extZip.browser_download_url;
+
+          if (isWin && winExe) {
+            primaryBtn.href = winExe.browser_download_url;
+            primaryText.textContent = `Download for Windows (${release.tag_name || "Latest"})`;
+          } else if (isMac && (macArm || macX64)) {
+            primaryBtn.href = (macArm || macX64).browser_download_url;
+            primaryText.textContent = `Download for macOS (${release.tag_name || "Latest"})`;
+          } else if (isLinux && linuxApp) {
+            primaryBtn.href = linuxApp.browser_download_url;
+            primaryText.textContent = `Download for Linux (${release.tag_name || "Latest"})`;
+          }
+        } catch {
+          // Keep clean fallback link to /releases/latest.
+        }
+      })();
+    </script>
+  </body>
+</html>

@@ -8,6 +8,8 @@
 ![Extension](https://img.shields.io/badge/Browser-Manifest%20V3%20(Chrome%20%2F%20Edge%20%2F%20Firefox)-4285F4?logo=googlechrome&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-green)
 
+**Website:** https://timothydzokoto.github.io/splicedm/ · **Releases:** https://github.com/timothydzokoto/splicedm/releases · **Privacy:** [Privacy Policy](docs/privacy.html)
+
 ---
 
 ## Features

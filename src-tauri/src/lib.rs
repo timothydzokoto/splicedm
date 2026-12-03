@@ -98,6 +98,9 @@ const MINI_WINDOW_MAX_HEIGHT: f64 = 468.0;
 const MINI_WINDOW_MARGIN_X: f64 = 18.0;
 const MINI_WINDOW_MARGIN_Y: f64 = 56.0;
 const UI_PREFS_FILENAME: &str = "ui_prefs.json";
+/// Set to `Some("<32-char Chrome Web Store ID>")` once SpliceDM Browser Companion is
+/// published so first launch auto-registers `com.splicedm.host` with zero manual setup.
+const OFFICIAL_CHROME_EXTENSION_ID: Option<&str> = None;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1415,6 +1418,16 @@ pub fn run() {
             app.manage(bridge_server);
 
             setup_system_tray(app)?;
+
+            // Once an official Chrome Web Store Extension ID is configured, auto-register the
+            // native messaging host quietly on startup so browser handoffs work out of the box.
+            if let Some(ext_id) = OFFICIAL_CHROME_EXTENSION_ID {
+                let app_for_reg = app.handle().clone();
+                let ext_id_owned = ext_id.to_owned();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _ = register_native_host(app_for_reg, ext_id_owned);
+                });
+            }
 
             // Pre-create the hidden compact floating mini-window so browser handoffs appear instantly.
             let _ = create_mini_window(app.handle());
