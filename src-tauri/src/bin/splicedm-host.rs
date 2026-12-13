@@ -12,9 +12,10 @@ use splicedm_lib::protocol::{
     NativeResponse,
 };
 
+const BRIDGE_CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
 const BRIDGE_IO_TIMEOUT: Duration = Duration::from_secs(3);
 const AUTO_LAUNCH_WAIT: Duration = Duration::from_secs(12);
-const AUTO_LAUNCH_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const AUTO_LAUNCH_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 fn connect_bridge() -> Result<(TcpStream, BridgeConfig), NativeResponse> {
     let Some(config_path) = default_bridge_config_path() else {
@@ -31,13 +32,14 @@ fn connect_bridge() -> Result<(TcpStream, BridgeConfig), NativeResponse> {
     })?;
 
     let addr: SocketAddr = ([127, 0, 0, 1], config.port).into();
-    let stream = TcpStream::connect_timeout(&addr, BRIDGE_IO_TIMEOUT).map_err(|_| {
+    let stream = TcpStream::connect_timeout(&addr, BRIDGE_CONNECT_TIMEOUT).map_err(|_| {
         NativeResponse::Error {
             code: "APP_NOT_RUNNING".to_owned(),
             message: "SpliceDM desktop bridge is unreachable. Launch or restart SpliceDM."
                 .to_owned(),
         }
     })?;
+    let _ = stream.set_nodelay(true);
 
     Ok((stream, config))
 }
@@ -74,6 +76,12 @@ fn try_auto_launch_and_connect() -> Result<(TcpStream, BridgeConfig), NativeResp
         message: "SpliceDM desktop app is not running and executable path could not be located."
             .to_owned(),
     })?;
+
+    // Remove any stale `bridge.json` left behind by a previous unclean exit so the
+    // poll loop never stalls retrying a dead port while the new instance starts up.
+    if let Some(config_path) = default_bridge_config_path() {
+        let _ = std::fs::remove_file(config_path);
+    }
 
     let mut cmd = Command::new(&exe_path);
     // Launch with `--minimized` so cold-start browser handoffs do not flash the

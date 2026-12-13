@@ -1,6 +1,7 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,9 @@ use crate::state::ControlSignal;
 
 const PROGRESS_MARKER: &str = "SPLICEDM_PROGRESS|";
 const MEDIA_META_FILENAME: &str = "splicedm_media_meta.json";
+
+static MACOS_YTDLP_UNQUARANTINED: AtomicBool = AtomicBool::new(false);
+static MACOS_FFMPEG_UNQUARANTINED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -110,7 +114,9 @@ async fn resolve_writable_ytdlp(app: &AppHandle) -> Result<PathBuf, DownloadErro
     let writable_path = bin_dir.join(bin_name);
 
     if fs::try_exists(&writable_path).await.unwrap_or(false) {
-        clear_macos_quarantine(&writable_path).await;
+        if !MACOS_YTDLP_UNQUARANTINED.swap(true, Ordering::Relaxed) {
+            clear_macos_quarantine(&writable_path).await;
+        }
         return Ok(writable_path);
     }
 
@@ -122,11 +128,14 @@ async fn resolve_writable_ytdlp(app: &AppHandle) -> Result<PathBuf, DownloadErro
     if fs::create_dir_all(&bin_dir).await.is_ok()
         && copy_binary_without_xattrs(&bundled, &writable_path).await.is_ok()
     {
+        MACOS_YTDLP_UNQUARANTINED.store(true, Ordering::Relaxed);
         return Ok(writable_path);
     }
 
     // Graceful fallback if app_data_dir is somehow unwritable.
-    clear_macos_quarantine(&bundled).await;
+    if !MACOS_YTDLP_UNQUARANTINED.swap(true, Ordering::Relaxed) {
+        clear_macos_quarantine(&bundled).await;
+    }
     Ok(bundled)
 }
 
@@ -1851,15 +1860,17 @@ async fn run_ffmpeg_sidecar(
     args: Vec<String>,
     control_rx: &mut watch::Receiver<ControlSignal>,
 ) -> Result<(), DownloadError> {
-    if let Some(bundled_ffmpeg) = find_bundled_sidecar(
-        "ffmpeg",
-        if cfg!(target_os = "windows") {
-            "ffmpeg.exe"
-        } else {
-            "ffmpeg"
-        },
-    ) {
-        clear_macos_quarantine(&bundled_ffmpeg).await;
+    if !MACOS_FFMPEG_UNQUARANTINED.swap(true, Ordering::Relaxed) {
+        if let Some(bundled_ffmpeg) = find_bundled_sidecar(
+            "ffmpeg",
+            if cfg!(target_os = "windows") {
+                "ffmpeg.exe"
+            } else {
+                "ffmpeg"
+            },
+        ) {
+            clear_macos_quarantine(&bundled_ffmpeg).await;
+        }
     }
 
     let sidecar = app

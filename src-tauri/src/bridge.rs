@@ -230,6 +230,7 @@ impl BridgeServer {
                 let Ok((stream, _peer)) = listener.accept().await else {
                     break;
                 };
+                let _ = stream.set_nodelay(true);
                 let expected_token = Arc::clone(&shared_token);
                 let tx = handoff_tx.clone();
                 let conn_broker = Arc::clone(&task_broker);
@@ -677,6 +678,68 @@ mod tests {
         );
         assert_eq!(refreshed.headers.user_agent.as_deref(), Some("Chrome/131"));
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bridge_handles_handoff_on_persistent_subscribed_connection(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let cfg_path = dir.path().join("bridge.json");
+        let (handoff_tx, mut handoff_rx) = mpsc::channel(8);
+        let (_server, _conn_rx) = BridgeServer::start(cfg_path.clone(), handoff_tx).await?;
+        let cfg = crate::protocol::load_bridge_config(&cfg_path)?;
+
+        let stream = TcpStream::connect(("127.0.0.1", cfg.port)).await?;
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+
+        write_json_line(
+            &mut write_half,
+            &BridgeEnvelope {
+                token: cfg.token.clone(),
+                request: NativeRequest::Subscribe,
+            },
+        )
+        .await?;
+        let mut line = String::new();
+        reader.read_line(&mut line).await?;
+        assert!(matches!(
+            serde_json::from_str::<NativeResponse>(line.trim())?,
+            NativeResponse::Subscribed { .. }
+        ));
+
+        // Send a HandoffDownload over the exact same persistent subscribed TCP connection.
+        write_json_line(
+            &mut write_half,
+            &BridgeEnvelope {
+                token: cfg.token,
+                request: NativeRequest::HandoffDownload {
+                    handoff: BrowserHandoff {
+                        url: "https://cdn.example.com/fast.zip".to_owned(),
+                        filename: Some("fast.zip".to_owned()),
+                        headers: RequestHeaders::default(),
+                        tab_url: None,
+                        tab_title: None,
+                        is_media_stream: false,
+                    },
+                },
+            },
+        )
+        .await?;
+
+        line.clear();
+        reader.read_line(&mut line).await?;
+        assert!(matches!(
+            serde_json::from_str::<NativeResponse>(line.trim())?,
+            NativeResponse::Accepted {
+                is_media_stream: false,
+                ..
+            }
+        ));
+
+        let received = handoff_rx.recv().await.ok_or("missing handoff event")?;
+        assert_eq!(received.url, "https://cdn.example.com/fast.zip");
         Ok(())
     }
 }

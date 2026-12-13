@@ -23,9 +23,37 @@ const MAX_DOWNLOAD_AGE_MS = 30_000;
 const pendingRequestHeaders = new Map<string, RequestHeaders>();
 const handledDownloadIds = new Set<number>();
 
-// Persistent bidirectional Native Messaging port for Milestone 5 CDN Auto-Recovery.
+// Persistent bidirectional Native Messaging port for Milestone 5 CDN Auto-Recovery
+// and zero-spawn fast download handoffs (~2-5ms vs ~200-500ms oneshot process spawn).
 let recoveryPort: chrome.runtime.Port | null = null;
 let recoverySubscribed = false;
+
+interface PendingPortReply {
+  resolve: (resp: NativeResponse) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+const pendingPortReplies: PendingPortReply[] = [];
+
+// In-memory cache of extension preferences & skip filters to eliminate storage
+// round-trip latency on the `chrome.downloads.onCreated` hot path.
+interface CachedSettings {
+  interceptEnabled: boolean;
+  videoOverlayEnabled: boolean;
+  ignoredDomains: string[];
+  ignoredExtensions: string[];
+}
+let settingsCache: CachedSettings | null = null;
+
+function rejectAllPendingPortReplies(reason: string): void {
+  while (pendingPortReplies.length > 0) {
+    const waiter = pendingPortReplies.shift();
+    if (waiter) {
+      clearTimeout(waiter.timer);
+      waiter.reject(new Error(reason));
+    }
+  }
+}
 
 function ensureRecoverySubscription(): void {
   if (recoveryPort) return;
@@ -48,6 +76,7 @@ function ensureRecoverySubscription(): void {
         );
       } else if (msg.type === "error" && msg.code === "APP_NOT_RUNNING") {
         recoverySubscribed = false;
+        rejectAllPendingPortReplies(msg.message);
         try {
           port.disconnect();
         } catch {
@@ -55,6 +84,12 @@ function ensureRecoverySubscription(): void {
         }
         if (recoveryPort === port) {
           recoveryPort = null;
+        }
+      } else if (msg.type === "accepted" || msg.type === "pong" || msg.type === "error") {
+        const waiter = pendingPortReplies.shift();
+        if (waiter) {
+          clearTimeout(waiter.timer);
+          waiter.resolve(msg);
         }
       }
     });
@@ -65,6 +100,7 @@ function ensureRecoverySubscription(): void {
       if (recoveryPort === port) {
         recoveryPort = null;
         recoverySubscribed = false;
+        rejectAllPendingPortReplies("Persistent native host port disconnected");
       }
     });
 
@@ -258,7 +294,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 // Attempt immediate subscription on service worker wake.
 ensureRecoverySubscription();
 
-function sendNative(request: NativeRequest): Promise<NativeResponse> {
+function sendNativeOneshot(request: NativeRequest): Promise<NativeResponse> {
   return new Promise((resolve, reject) => {
     chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, request, (response: unknown) => {
       const err = chrome.runtime.lastError;
@@ -271,14 +307,94 @@ function sendNative(request: NativeRequest): Promise<NativeResponse> {
   });
 }
 
+function sendViaPersistentPort(request: NativeRequest): Promise<NativeResponse> {
+  return new Promise((resolve, reject) => {
+    if (!recoveryPort || !recoverySubscribed) {
+      reject(new Error("Persistent native port not ready"));
+      return;
+    }
+    const timer = setTimeout(() => {
+      const idx = pendingPortReplies.findIndex((w) => w.timer === timer);
+      if (idx !== -1) pendingPortReplies.splice(idx, 1);
+      reject(new Error("Persistent native port reply timeout"));
+    }, 2500);
+
+    pendingPortReplies.push({ resolve, reject, timer });
+    try {
+      recoveryPort.postMessage(request);
+    } catch (err) {
+      const idx = pendingPortReplies.findIndex((w) => w.timer === timer);
+      if (idx !== -1) pendingPortReplies.splice(idx, 1);
+      clearTimeout(timer);
+      reject(err instanceof Error ? err : new Error(String(err)));
+    }
+  });
+}
+
+/// Sends a Native Messaging request over the already-open persistent port when connected
+/// (~2-5ms, zero process spawn), falling back to oneshot `sendNativeMessage` when SpliceDM
+/// desktop is closed and needs to be auto-launched.
+async function sendNative(request: NativeRequest): Promise<NativeResponse> {
+  if (recoveryPort && recoverySubscribed) {
+    try {
+      return await sendViaPersistentPort(request);
+    } catch {
+      // Port dropped mid-flight; fall back cleanly to oneshot (which can also auto-launch).
+    }
+  }
+  const resp = await sendNativeOneshot(request);
+  if (resp.type === "accepted") {
+    ensureRecoverySubscription();
+  }
+  return resp;
+}
+
+async function loadSettingsCache(): Promise<CachedSettings> {
+  if (settingsCache) return settingsCache;
+  const data = await chrome.storage.local.get([
+    STORAGE_INTERCEPT_KEY,
+    STORAGE_OVERLAY_KEY,
+    STORAGE_IGNORED_DOMAINS_KEY,
+    STORAGE_IGNORED_EXTENSIONS_KEY,
+  ]);
+  settingsCache = {
+    interceptEnabled: data[STORAGE_INTERCEPT_KEY] !== false,
+    videoOverlayEnabled: data[STORAGE_OVERLAY_KEY] !== false,
+    ignoredDomains: normalizeDomainList(data[STORAGE_IGNORED_DOMAINS_KEY]),
+    ignoredExtensions: normalizeExtensionList(data[STORAGE_IGNORED_EXTENSIONS_KEY]),
+  };
+  return settingsCache;
+}
+
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName !== "local" || !settingsCache) return;
+  if (STORAGE_INTERCEPT_KEY in changes) {
+    settingsCache.interceptEnabled = changes[STORAGE_INTERCEPT_KEY].newValue !== false;
+  }
+  if (STORAGE_OVERLAY_KEY in changes) {
+    settingsCache.videoOverlayEnabled = changes[STORAGE_OVERLAY_KEY].newValue !== false;
+  }
+  if (STORAGE_IGNORED_DOMAINS_KEY in changes) {
+    settingsCache.ignoredDomains = normalizeDomainList(
+      changes[STORAGE_IGNORED_DOMAINS_KEY].newValue,
+    );
+  }
+  if (STORAGE_IGNORED_EXTENSIONS_KEY in changes) {
+    settingsCache.ignoredExtensions = normalizeExtensionList(
+      changes[STORAGE_IGNORED_EXTENSIONS_KEY].newValue,
+    );
+  }
+});
+
+// Warm settings cache immediately on service worker wake.
+void loadSettingsCache();
+
 async function isInterceptEnabled(): Promise<boolean> {
-  const data = await chrome.storage.local.get(STORAGE_INTERCEPT_KEY);
-  return data[STORAGE_INTERCEPT_KEY] !== false;
+  return (await loadSettingsCache()).interceptEnabled;
 }
 
 async function isVideoOverlayEnabled(): Promise<boolean> {
-  const data = await chrome.storage.local.get(STORAGE_OVERLAY_KEY);
-  return data[STORAGE_OVERLAY_KEY] !== false;
+  return (await loadSettingsCache()).videoOverlayEnabled;
 }
 
 function normalizeDomainList(list: unknown): string[] {
@@ -315,13 +431,10 @@ async function getIgnoreRules(): Promise<{
   ignoredDomains: string[];
   ignoredExtensions: string[];
 }> {
-  const data = await chrome.storage.local.get([
-    STORAGE_IGNORED_DOMAINS_KEY,
-    STORAGE_IGNORED_EXTENSIONS_KEY,
-  ]);
+  const cached = await loadSettingsCache();
   return {
-    ignoredDomains: normalizeDomainList(data[STORAGE_IGNORED_DOMAINS_KEY]),
-    ignoredExtensions: normalizeExtensionList(data[STORAGE_IGNORED_EXTENSIONS_KEY]),
+    ignoredDomains: cached.ignoredDomains,
+    ignoredExtensions: cached.ignoredExtensions,
   };
 }
 
@@ -491,11 +604,11 @@ async function handleCreatedDownload(item: chrome.downloads.DownloadItem): Promi
     return;
   }
 
-  if (!(await isInterceptEnabled())) {
+  const { interceptEnabled, ignoredDomains, ignoredExtensions } = await loadSettingsCache();
+  if (!interceptEnabled) {
     return;
   }
 
-  const { ignoredDomains, ignoredExtensions } = await getIgnoreRules();
   if (
     shouldIgnoreDownload(
       targetUrl,
