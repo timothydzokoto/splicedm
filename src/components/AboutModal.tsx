@@ -34,7 +34,7 @@ interface AboutModalProps {
 }
 
 export function AboutModal({ activeDownloadsCount = 0, onClose }: AboutModalProps) {
-  const [appVersion, setAppVersion] = useState("0.6.0");
+  const [appVersion, setAppVersion] = useState("0.6.1");
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [installPercent, setInstallPercent] = useState<number | null>(null);
