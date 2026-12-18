@@ -165,7 +165,7 @@ flowchart LR
 
 ## Testing & Production Builds
 
-- **Run the Rust test suite (45 unit & integration tests covering HTTP chunking, dynamic work stealing, live speed throttling, concurrency queuing, force-start, proxy validation, SQLite resume & link refresh, media/playlist parsing & resume metadata, compact mini-window geometry, Native Messaging framing, SHA-256 verification, and 403 CDN auto-recovery):**
+- **Run the Rust test suite (47 unit & integration tests covering HTTP chunking, dynamic work stealing, live speed throttling, concurrency queuing, force-start, proxy validation, SQLite resume & link refresh, media/playlist parsing & resume metadata, compact mini-window geometry, semver update checks, persistent Native Messaging handoffs, SHA-256 verification, and 403 CDN auto-recovery):**
   ```bash
   cargo test --manifest-path src-tauri/Cargo.toml
   ```

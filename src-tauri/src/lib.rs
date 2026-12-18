@@ -55,6 +55,115 @@ pub struct EngineSettings {
     pub max_concurrent: usize,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LatestReleaseInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub release_url: String,
+    pub release_notes: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubLatestReleasePayload {
+    tag_name: String,
+    html_url: String,
+    #[serde(default)]
+    body: Option<String>,
+}
+
+fn parse_semver_triplet(raw: &str) -> Option<(u64, u64, u64)> {
+    let cleaned = raw.trim().trim_start_matches(['v', 'V']);
+    let core = cleaned.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+fn is_newer_semver(current: &str, candidate: &str) -> bool {
+    match (parse_semver_triplet(current), parse_semver_triplet(candidate)) {
+        (Some(cur), Some(cand)) => cand > cur,
+        _ => false,
+    }
+}
+
+#[tauri::command]
+async fn check_github_latest_release(
+    state: State<'_, DownloadManagerState>,
+) -> Result<LatestReleaseInfo, DownloadError> {
+    let current_version = env!("CARGO_PKG_VERSION").to_owned();
+    let client = state.client();
+    let resp = client
+        .get("https://api.github.com/repos/timothydzokoto/splicedm/releases/latest")
+        .header(
+            reqwest::header::USER_AGENT,
+            format!("SpliceDM/{current_version}"),
+        )
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await?;
+
+    if !resp.status().is_success() {
+        return Err(DownloadError::HttpStatus {
+            status: resp.status().as_u16(),
+        });
+    }
+
+    let body_text = resp.text().await?;
+    let payload: GitHubLatestReleasePayload = serde_json::from_str(&body_text)
+        .map_err(|err| DownloadError::MediaParse(format!("Invalid GitHub release JSON: {err}")))?;
+    let latest_version = payload.tag_name.trim().trim_start_matches(['v', 'V']).to_owned();
+    let update_available = is_newer_semver(&current_version, &latest_version);
+
+    Ok(LatestReleaseInfo {
+        current_version,
+        latest_version,
+        update_available,
+        release_url: payload.html_url,
+        release_notes: payload.body.unwrap_or_default(),
+    })
+}
+
+#[tauri::command]
+async fn get_diagnostics_summary(
+    app: AppHandle,
+    state: State<'_, DownloadManagerState>,
+    bridge: State<'_, BridgeServer>,
+    prefs: State<'_, Arc<MiniWindowPrefs>>,
+) -> Result<String, DownloadError> {
+    let ytdlp_ver = engine_get_ytdlp_version(&app)
+        .await
+        .unwrap_or_else(|_| "unavailable".to_owned());
+    let bridge_status = bridge.status();
+    let speed_limit = state.limiter().limit_bps();
+    let max_concurrent = state.concurrency().max_concurrent();
+    let proxy_configured = state.proxy_url().is_some();
+    let compact_mode = prefs.is_compact_handoff();
+
+    Ok(format!(
+        "SpliceDM Diagnostics\n\
+         - App Version: v{}\n\
+         - Platform: {} / {}\n\
+         - yt-dlp Version: {}\n\
+         - Native Bridge: running={}, extension_connected={}\n\
+         - Engine: max_concurrent={}, speed_limit_bps={}, proxy_configured={}\n\
+         - Compact Floating Window: {}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        ytdlp_ver,
+        bridge_status.running,
+        bridge_status.extension_connected,
+        max_concurrent,
+        speed_limit,
+        proxy_configured,
+        compact_mode,
+    ))
+}
+
 /// Buffers browser handoffs that arrive during cold app launch before React mounts
 /// its `browser-handoff` listener, preventing dropped downloads on auto-launch.
 struct PendingHandoffQueue {
@@ -1376,6 +1485,8 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let data_dir = app
                 .path()
@@ -1478,6 +1589,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_default_download_dir,
             get_engine_settings,
+            check_github_latest_release,
+            get_diagnostics_summary,
             set_speed_limit,
             set_max_concurrent_downloads,
             get_proxy_url,
@@ -1626,5 +1739,16 @@ mod tests {
         let reloaded = MiniWindowPrefs::load(prefs_path);
         assert!(!reloaded.is_compact_handoff());
         Ok(())
+    }
+
+    #[test]
+    fn compares_semver_versions_accurately() {
+        assert!(is_newer_semver("0.6.0", "0.6.1"));
+        assert!(is_newer_semver("0.6.0", "v0.7.0"));
+        assert!(is_newer_semver("0.6.9", "1.0.0"));
+        assert!(!is_newer_semver("0.6.0", "0.6.0"));
+        assert!(!is_newer_semver("0.6.1", "0.6.0"));
+        assert!(!is_newer_semver("1.0.0", "0.9.9"));
+        assert!(!is_newer_semver("0.6.0", "invalid"));
     }
 }

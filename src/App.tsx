@@ -56,6 +56,7 @@ import type {
   StreamKind,
 } from "./types/download";
 import { playCompletionChime, sendDesktopNotification } from "./utils/notify";
+import { checkForAppUpdate, type AppUpdateStatus } from "./utils/updater";
 import "./App.css";
 
 const ORGANIZE_STORAGE_KEY = "splicedm.organizeByCategory";
@@ -70,6 +71,8 @@ const PROXY_STORAGE_KEY = "splicedm.proxyUrl";
 const CLIPBOARD_MONITOR_STORAGE_KEY = "splicedm.clipboardMonitor";
 const COMPACT_HANDOFF_STORAGE_KEY = "splicedm.compactHandoff";
 const AUTO_CLOSE_MINI_STORAGE_KEY = "splicedm.autoCloseMini";
+const LAST_UPDATE_CHECK_STORAGE_KEY = "splicedm.lastUpdateCheck";
+const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
 const DOWNLOADABLE_URL_EXT =
   /\.(zip|rar|7z|tar|gz|tgz|bz2|xz|iso|img|exe|msi|dmg|pkg|deb|rpm|appimage|apk|bin|pdf|mp4|mkv|webm|mov|avi|mp3|flac|wav|m4a|m3u8|mpd)(\?|$)/i;
@@ -252,6 +255,11 @@ export default function App() {
     action: Exclude<PostQueueAction, "none">;
     secsLeft: number;
   } | null>(null);
+  const [availableUpdate, setAvailableUpdate] = useState<
+    Exclude<AppUpdateStatus, { kind: "upToDate" }> | null
+  >(null);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateInstallPct, setUpdateInstallPct] = useState<number | null>(null);
 
   const [downloads, setDownloads] = useState<DownloadItemState[]>([]);
   const [speedHistory, setSpeedHistory] = useState<number[]>(() => Array(28).fill(0));
@@ -948,6 +956,28 @@ export default function App() {
     void invoke("set_compact_handoff_mode", { enabled: compactHandoff }).catch(() => {});
     if (proxyUrl.trim()) {
       void invoke("set_proxy_url", { proxyUrl: proxyUrl.trim() }).catch(() => {});
+    }
+
+    // Silent background update check (throttled to at most once every 24 hours).
+    let lastChecked = 0;
+    try {
+      lastChecked = Number(localStorage.getItem(LAST_UPDATE_CHECK_STORAGE_KEY) ?? "0");
+    } catch {
+      lastChecked = 0;
+    }
+    if (!Number.isFinite(lastChecked) || Date.now() - lastChecked >= UPDATE_CHECK_INTERVAL_MS) {
+      try {
+        localStorage.setItem(LAST_UPDATE_CHECK_STORAGE_KEY, String(Date.now()));
+      } catch {
+        // Ignore storage errors.
+      }
+      void checkForAppUpdate()
+        .then((status) => {
+          if (status.kind !== "upToDate") {
+            setAvailableUpdate(status);
+          }
+        })
+        .catch(() => {});
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -2019,6 +2049,69 @@ export default function App() {
         />
 
         <main className="workspace-content">
+          {availableUpdate && (
+            <div className="banner-clipboard" role="status">
+              <div className="banner-clipboard-info">
+                <Sparkles size={15} />
+                <span>
+                  <strong>SpliceDM v{availableUpdate.version}</strong> is available
+                  {availableUpdate.kind === "signed"
+                    ? " (signed in-app update ready)"
+                    : " on GitHub Releases"}
+                </span>
+              </div>
+              <div className="banner-clipboard-actions">
+                {availableUpdate.kind === "signed" ? (
+                  <button
+                    type="button"
+                    className="btn-primary btn-xs"
+                    disabled={installingUpdate}
+                    onClick={() => {
+                      if (stats.activeCount > 0) {
+                        setFormError(
+                          `Pause or finish ${stats.activeCount} active transfer(s) before installing update.`,
+                        );
+                        return;
+                      }
+                      setInstallingUpdate(true);
+                      void availableUpdate
+                        .install((pct) => setUpdateInstallPct(pct))
+                        .catch((err) => {
+                          setFormError(extractErrorMessage(err));
+                          setInstallingUpdate(false);
+                        });
+                    }}
+                  >
+                    {installingUpdate
+                      ? updateInstallPct !== null
+                        ? `Installing (${updateInstallPct}%)...`
+                        : "Installing..."
+                      : "Install & Restart"}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn-primary btn-xs"
+                    onClick={() =>
+                      void invoke("open_external_url", {
+                        url: availableUpdate.releaseUrl,
+                      }).catch(() => {})
+                    }
+                  >
+                    Download Release
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn-subtle"
+                  disabled={installingUpdate}
+                  onClick={() => setAvailableUpdate(null)}
+                >
+                  Later
+                </button>
+              </div>
+            </div>
+          )}
           {powerCountdown && (
             <div className="banner-clipboard" role="alert">
               <div className="banner-clipboard-info">
@@ -2328,7 +2421,12 @@ export default function App() {
         />
       )}
 
-      {aboutOpen && <AboutModal onClose={() => setAboutOpen(false)} />}
+      {aboutOpen && (
+        <AboutModal
+          activeDownloadsCount={stats.activeCount}
+          onClose={() => setAboutOpen(false)}
+        />
+      )}
     </div>
   );
 }

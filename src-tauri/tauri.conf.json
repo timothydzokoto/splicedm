@@ -66,5 +66,13 @@
         "bundleMediaFramework": false
       }
     }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDRGRDM4Q0UxQjVFMTRGN0MKUldSOFQrRzE0WXpUVDVMZUl4N1JmL21adlR5bVpaOUtQaUo5SHlnSVJmYnBUQjJnS2dYWk55WmsK",
+      "endpoints": [
+        "https://github.com/timothydzokoto/splicedm/releases/latest/download/latest.json"
+      ]
+    }
   }
 }
