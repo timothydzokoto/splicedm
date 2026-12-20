@@ -5,7 +5,7 @@ description = "SpliceDM — High-performance cross-platform Internet Download Ma
 authors = ["Timothy Dzokoto"]
 homepage = "https://github.com/timothydzokoto"
 repository = "https://github.com/timothydzokoto/splicedm"
-license = "MIT"
+license = "GPL-3.0-only"
 edition = "2021"
 default-run = "splicedm"
 

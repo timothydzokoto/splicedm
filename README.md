@@ -6,7 +6,7 @@
 ![Rust](https://img.shields.io/badge/Rust-Tokio%20%2B%20Reqwest%20%2B%20SQLite-DEA584?logo=rust&logoColor=white)
 ![React](https://img.shields.io/badge/Frontend-React%2019%20%2B%20TypeScript-61DAFB?logo=react&logoColor=black)
 ![Extension](https://img.shields.io/badge/Browser-Manifest%20V3%20(Chrome%20%2F%20Edge%20%2F%20Firefox)-4285F4?logo=googlechrome&logoColor=white)
-![License](https://img.shields.io/badge/License-MIT-green)
+![License](https://img.shields.io/badge/License-GPLv3-blue)
 
 **Website:** https://timothydzokoto.github.io/splicedm/ · **Releases:** https://github.com/timothydzokoto/splicedm/releases · **Privacy:** [Privacy Policy](docs/privacy.html)
 
@@ -225,4 +225,6 @@ flowchart LR
 
 ## License
 
-MIT
+SpliceDM is licensed under the **GNU General Public License v3.0 (`GPL-3.0-only`)** — see [LICENSE](LICENSE) for the full text.
+
+> **Brand Notice:** While the source code is licensed under GPLv3, the **SpliceDM** name and custom logo remain the property of Timothy Dzokoto. Forks or redistributed derivatives should use a distinct name and icon. See [CONTRIBUTING.md](CONTRIBUTING.md) if you plan to submit pull requests.

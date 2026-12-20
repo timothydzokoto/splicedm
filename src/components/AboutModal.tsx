@@ -173,7 +173,7 @@ export function AboutModal({ activeDownloadsCount = 0, onClose }: AboutModalProp
               <Scale size={13} />
               License
             </span>
-            <span className="about-val">MIT · Copyright © 2026 {DEVELOPER_NAME}</span>
+            <span className="about-val">GPLv3 · Copyright © 2026 {DEVELOPER_NAME}</span>
           </div>
         </div>
 

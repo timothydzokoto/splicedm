@@ -33,7 +33,7 @@
     "shortDescription": "High-performance multi-segment download manager with streaming media extraction",
     "longDescription": "SpliceDM is a cross-platform Internet Download Manager (IDM) alternative featuring parallel HTTP Range downloads with dynamic segment work stealing, SQLite crash recovery, bundled yt-dlp/ffmpeg sidecars, and a Manifest V3 browser companion.",
     "copyright": "Copyright (c) 2026 Timothy Dzokoto",
-    "license": "MIT",
+    "license": "GPL-3.0-only",
     "externalBin": [
       "binaries/yt-dlp",
       "binaries/ffmpeg",
