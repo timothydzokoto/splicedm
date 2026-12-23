@@ -1,8 +1,9 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::OnceLock;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
@@ -11,7 +12,7 @@ use tauri_plugin_shell::ShellExt;
 use tokio::fs;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command as TokioCommand;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Mutex as AsyncMutex};
 use url::Url;
 
 use crate::categories::{classify_file, resolve_target_dir, FileCategory};
@@ -26,6 +27,153 @@ const MEDIA_META_FILENAME: &str = "splicedm_media_meta.json";
 
 static MACOS_YTDLP_UNQUARANTINED: AtomicBool = AtomicBool::new(false);
 static MACOS_FFMPEG_UNQUARANTINED: AtomicBool = AtomicBool::new(false);
+static DETECTED_JS_RUNTIMES: OnceLock<Vec<String>> = OnceLock::new();
+static LAST_AUTO_YTDLP_UPDATE_SECS: AtomicI64 = AtomicI64::new(0);
+static AUTO_YTDLP_UPDATE_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+
+const AUTO_YTDLP_UPDATE_COOLDOWN_SECS: i64 = 6 * 60 * 60; // 6 hours
+
+fn find_executable_in_dirs(bin_names: &[&str], extra_dirs: &[PathBuf]) -> Option<PathBuf> {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for name in bin_names {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    for dir in extra_dirs {
+        for name in bin_names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Discovers installed JavaScript runtimes (`deno`, `node`, `bun`, `quickjs`) once per session
+/// so `yt-dlp` can solve YouTube JS challenges and unlock full VP9/AV1/Opus/4K formats even
+/// when launched from a GUI environment with a minimal `PATH`.
+fn detect_js_runtime_specs() -> &'static [String] {
+    DETECTED_JS_RUNTIMES.get_or_init(|| {
+        let mut extra_dirs: Vec<PathBuf> = Vec::new();
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(pf) = std::env::var_os("ProgramFiles") {
+                extra_dirs.push(PathBuf::from(pf).join("nodejs"));
+            }
+            if let Some(profile) = std::env::var_os("USERPROFILE") {
+                let home = PathBuf::from(profile);
+                extra_dirs.push(home.join(".deno").join("bin"));
+                extra_dirs.push(home.join(".bun").join("bin"));
+            }
+            if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+                extra_dirs.push(PathBuf::from(local).join("Programs").join("nodejs"));
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            extra_dirs.push(PathBuf::from("/opt/homebrew/bin"));
+            extra_dirs.push(PathBuf::from("/usr/local/bin"));
+            if let Some(home) = std::env::var_os("HOME") {
+                let h = PathBuf::from(home);
+                extra_dirs.push(h.join(".deno/bin"));
+                extra_dirs.push(h.join(".bun/bin"));
+                extra_dirs.push(h.join(".volta/bin"));
+            }
+        }
+
+        let probes: &[(&str, &[&str])] = if cfg!(target_os = "windows") {
+            &[
+                ("deno", &["deno.exe"]),
+                ("node", &["node.exe"]),
+                ("bun", &["bun.exe"]),
+                ("quickjs", &["qjs.exe", "quickjs.exe"]),
+            ]
+        } else {
+            &[
+                ("deno", &["deno"]),
+                ("node", &["node"]),
+                ("bun", &["bun"]),
+                ("quickjs", &["qjs", "quickjs"]),
+            ]
+        };
+
+        let mut specs = Vec::new();
+        for (runtime_id, bin_names) in probes {
+            if let Some(path) = find_executable_in_dirs(bin_names, &extra_dirs) {
+                specs.push(format!("{runtime_id}:{}", path.to_string_lossy()));
+            }
+        }
+        specs
+    })
+}
+
+fn append_js_runtime_args(args: &mut Vec<String>, specs: &[String]) {
+    for spec in specs {
+        args.push("--js-runtimes".to_owned());
+        args.push(spec.clone());
+    }
+}
+
+fn is_likely_stale_ytdlp_error(err: &DownloadError) -> bool {
+    match err {
+        DownloadError::Sidecar {
+            binary: "yt-dlp",
+            message,
+        } => {
+            let lower = message.to_ascii_lowercase();
+            lower.contains("this video is not available")
+                || lower.contains("unable to extract")
+                || lower.contains("requested format is not available")
+                || lower.contains("n challenge")
+                || lower.contains("signature extraction failed")
+                || lower.contains("sign in to confirm")
+        }
+        _ => false,
+    }
+}
+
+fn ytdlp_update_changed_version(summary: &str) -> bool {
+    let lower = summary.to_ascii_lowercase();
+    !lower.contains("up to date") && !lower.contains("up-to-date")
+}
+
+/// Self-healing fallback: when YouTube extraction fails with a stale-extractor error,
+/// runs `yt-dlp -U` at most once every 6 hours and returns `true` only if a newer
+/// `yt-dlp` release was actually installed so the caller can transparently retry.
+async fn try_auto_update_ytdlp(app: &AppHandle) -> bool {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let last = LAST_AUTO_YTDLP_UPDATE_SECS.load(Ordering::Relaxed);
+    if now_secs > 0 && last > 0 && now_secs.saturating_sub(last) < AUTO_YTDLP_UPDATE_COOLDOWN_SECS {
+        return false;
+    }
+
+    let lock = AUTO_YTDLP_UPDATE_LOCK.get_or_init(|| AsyncMutex::new(()));
+    let _guard = lock.lock().await;
+
+    // Re-check cooldown after acquiring the lock so concurrent tabs don't double-update.
+    let recheck = LAST_AUTO_YTDLP_UPDATE_SECS.load(Ordering::Relaxed);
+    if now_secs > 0
+        && recheck > 0
+        && now_secs.saturating_sub(recheck) < AUTO_YTDLP_UPDATE_COOLDOWN_SECS
+    {
+        return false;
+    }
+    LAST_AUTO_YTDLP_UPDATE_SECS.store(now_secs, Ordering::Relaxed);
+
+    match update_ytdlp(app).await {
+        Ok(summary) => ytdlp_update_changed_version(&summary),
+        Err(_) => false,
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -510,6 +658,13 @@ pub async fn inspect_playlist(
         match run_ytdlp_playlist_inspect(app, trimmed, &parsed, None, proxy_url).await {
             Ok(stdout) => return parse_ytdlp_playlist_json(&stdout, trimmed),
             Err(first_err) => {
+                if is_likely_stale_ytdlp_error(&first_err) && try_auto_update_ytdlp(app).await {
+                    if let Ok(stdout) =
+                        run_ytdlp_playlist_inspect(app, trimmed, &parsed, None, proxy_url).await
+                    {
+                        return parse_ytdlp_playlist_json(&stdout, trimmed);
+                    }
+                }
                 if clean_headers.cookie.is_some() {
                     if let Ok(stdout) = run_ytdlp_playlist_inspect(
                         app,
@@ -548,6 +703,7 @@ async fn run_ytdlp_playlist_inspect(
         "--no-warnings".to_owned(),
         "--skip-download".to_owned(),
     ];
+    append_js_runtime_args(&mut args, detect_js_runtime_specs());
 
     if let Some(proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
         args.push("--proxy".to_owned());
@@ -616,6 +772,13 @@ pub async fn inspect_media_formats(
         match run_ytdlp_inspect(app, trimmed, &parsed, None, proxy_url).await {
             Ok(stdout) => return parse_ytdlp_info_json(&stdout, trimmed, stream_kind),
             Err(first_err) => {
+                if is_likely_stale_ytdlp_error(&first_err) && try_auto_update_ytdlp(app).await {
+                    if let Ok(stdout) =
+                        run_ytdlp_inspect(app, trimmed, &parsed, None, proxy_url).await
+                    {
+                        return parse_ytdlp_info_json(&stdout, trimmed, stream_kind);
+                    }
+                }
                 if clean_headers.cookie.is_some() {
                     if let Ok(stdout) =
                         run_ytdlp_inspect(app, trimmed, &parsed, Some(&clean_headers), proxy_url)
@@ -648,6 +811,7 @@ async fn run_ytdlp_inspect(
         "--no-warnings".to_owned(),
         "--skip-download".to_owned(),
     ];
+    append_js_runtime_args(&mut args, detect_js_runtime_specs());
 
     if let Some(proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
         args.push("--proxy".to_owned());
@@ -1568,6 +1732,7 @@ async fn run_ytdlp_download(
     let output_str = output_template.to_string_lossy().into_owned();
     let mut args =
         build_ytdlp_download_args(format_selector, output_str, limit_bps, download_subs, proxy_url);
+    append_js_runtime_args(&mut args, detect_js_runtime_specs());
 
     let parsed_url = Url::parse(url).ok();
     let is_youtube = detect_stream_url(url) == Some(StreamKind::YouTube);
@@ -2740,5 +2905,44 @@ mod tests {
         fs::write(dir.path().join("audio.m4a.part"), vec![0u8; 1024]).await?;
         assert_eq!(measure_staged_bytes(dir.path()).await, 5120);
         Ok(())
+    }
+
+    #[test]
+    fn detects_stale_ytdlp_errors_and_formats_js_runtime_args() {
+        assert!(is_likely_stale_ytdlp_error(&DownloadError::Sidecar {
+            binary: "yt-dlp",
+            message: "ERROR: [youtube] MYfPyJaJ0h4: This video is not available".to_owned(),
+        }));
+        assert!(is_likely_stale_ytdlp_error(&DownloadError::Sidecar {
+            binary: "yt-dlp",
+            message: "WARNING: n challenge solving failed".to_owned(),
+        }));
+        assert!(!is_likely_stale_ytdlp_error(&DownloadError::Sidecar {
+            binary: "ffmpeg",
+            message: "This video is not available".to_owned(),
+        }));
+        assert!(!is_likely_stale_ytdlp_error(&DownloadError::Cancelled));
+
+        assert!(ytdlp_update_changed_version(
+            "Updated yt-dlp to stable@2026.12.12 from yt-dlp/yt-dlp"
+        ));
+        assert!(!ytdlp_update_changed_version(
+            "yt-dlp is up to date (stable@2026.12.12)"
+        ));
+
+        let mut args = vec!["--skip-download".to_owned()];
+        append_js_runtime_args(
+            &mut args,
+            &[
+                "deno:/usr/local/bin/deno".to_owned(),
+                "node:C:\\Program Files\\nodejs\\node.exe".to_owned(),
+            ],
+        );
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--js-runtimes", "deno:/usr/local/bin/deno"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--js-runtimes", "node:C:\\Program Files\\nodejs\\node.exe"]));
     }
 }
